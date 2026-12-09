@@ -23,7 +23,7 @@
 
 ### 方式一：下载 exe（推荐）
 
-前往 [Releases](../../releases) 下载最新的 `文件夹变化对比器.exe`，双击即可运行，**无需安装 Python 或任何依赖**。
+前往 [Releases](../../releases) 下载最新的 `FolderDiff-v1.2.0-win.exe`（即 exe 附件），双击即可运行，**无需安装 Python 或任何依赖**。
 
 首次运行时 Windows 若提示 SmartScreen，选择「更多信息」→「仍要运行」。
 
