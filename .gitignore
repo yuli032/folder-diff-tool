@@ -1,0 +1,24 @@
+# Python 缓存与编译产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# PyInstaller 打包中间产物
+build/
+*.spec
+
+# 打包输出目录（exe 请通过 GitHub Release 发布，不提交到仓库）
+dist/
+
+# 程序运行生成的历史记录与日志（含本机路径，切勿提交）
+folder_diff_records.json
+folder_diff_records.json.bak
+folder_diff_records.json.corrupt.*
+folder_diff_crash.log
+
+# 系统 / 编辑器临时文件
+.DS_Store
+Thumbs.db
+*.tmp
+.idea/
+.vscode/

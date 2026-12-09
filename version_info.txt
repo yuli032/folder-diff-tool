@@ -1,0 +1,34 @@
+# UTF-8
+#
+# Windows 可执行文件版本资源：让 exe 属性页显示完整信息，便于分享与识别。
+# 由 PyInstaller 的 --version-file 参数嵌入。
+
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 2, 0, 0),
+    prodvers=(1, 2, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '080404B0',
+        [
+          StringStruct('CompanyName', '个人使用'),
+          StringStruct('FileDescription', '文件夹变化对比器 - 本地文件快照与差异比对'),
+          StringStruct('FileVersion', '1.2.0.0'),
+          StringStruct('InternalName', 'FolderDiff'),
+          StringStruct('LegalCopyright', '个人使用'),
+          StringStruct('OriginalFilename', '文件夹变化对比器.exe'),
+          StringStruct('ProductName', '文件夹变化对比器'),
+          StringStruct('ProductVersion', '1.2.0.0'),
+        ])
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
