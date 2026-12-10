@@ -5,8 +5,8 @@
 
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 2, 0, 0),
-    prodvers=(1, 2, 0, 0),
+    filevers=(1, 5, 2, 0),
+    prodvers=(1, 5, 2, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -21,12 +21,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', '个人使用'),
           StringStruct('FileDescription', '文件夹变化对比器 - 本地文件快照与差异比对'),
-          StringStruct('FileVersion', '1.2.0.0'),
+          StringStruct('FileVersion', '1.5.2.0'),
           StringStruct('InternalName', 'FolderDiff'),
           StringStruct('LegalCopyright', '个人使用'),
           StringStruct('OriginalFilename', '文件夹变化对比器.exe'),
           StringStruct('ProductName', '文件夹变化对比器'),
-          StringStruct('ProductVersion', '1.2.0.0'),
+          StringStruct('ProductVersion', '1.5.2.0'),
         ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

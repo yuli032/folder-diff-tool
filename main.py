@@ -4,17 +4,34 @@
 =====================================================================
 用途：
     为本地文件夹建立"文件快照"，并在之后与当前状态对比，精准找出
-    新增 / 减少的文件，方便把变化的文件定向同步到网盘。
+    新增 / 减少 / 修改的文件，方便把变化的文件定向同步到网盘。
 
 核心设计：
-    1. 快照以「相对路径」为唯一标识：记录 {相对路径: {大小, 修改时间}}。
+    1. 快照以「相对路径」为唯一标识：记录 {相对路径: {大小, 修改时间, 内容哈希}}。
        —— 这样即使整个文件夹被移动到别的盘符，也能正确识别同一个文件。
     2. 历史记录保存在本机 JSON 文件里，按「文件夹绝对路径」作为键，
        因此可以同时在多个文件夹之间来回切换而互不干扰。
-    3. 对比严格按相对路径做集合差集：
+    3. 对比分四类：
           新增 = 当前有、历史没有
           减少 = 历史有、当前没有
-       文件大小与修改时间仅作为快照信息留存，不参与新增/减少判定。
+          修改 = 两边路径都有，但内容不同
+          移动/重命名 = 路径不同但内容指纹相同（同一个文件换了位置或名字）
+    4. "修改"与"移动/重命名"判定均优先用 SHA-256 内容哈希（最准确，能识别
+       仅改内容不改时间、或仅碰了一下时间戳但内容未变的情况）；旧版快照无
+       哈希时自动回退到「大小 + 修改时间」比对，保证历史数据兼容。超大文件
+       与读不出的文件同样回退，不拖慢扫描。
+    5. 改名并编辑内容的情况：哈希已变化无法直接配对，改以「创建时间」
+       （Windows 下重命名、编辑都不改变它）识别同一个文件；老快照无
+       创建时间时回退到「旧修改时间 ≈ 新创建时间」推断。
+    6. 配对宁可少配、不可错配：空文件（内容哈希恒定相同）不参与内容
+       配对，因此「删掉一个空文件 + 新建一个空文件」会如实报成
+       「减少 + 新增」，不会被误判成重命名。
+    7. 目录本身无内容：整目录改名/移动时，先配对其下所有文件，再根据
+       「旧父目录 → 新父目录」的投票推断；空文件夹移动则用末级同名目录
+       配对识别。
+
+    8. 顶端栏「管理历史记录」：表格展示已记录条目，支持过滤、按条删除，
+       删除只影响选中条目，不波及其他记录与其他文件夹。
 
 运行方式：
     源码运行：  python main.py
@@ -24,25 +41,35 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import posixpath
+import shutil
 import subprocess
 import sys
 import traceback
+from collections import defaultdict
 from datetime import datetime
 
 from PyQt5.QtCore import QRect, Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QTextCharFormat, QTextCursor
 from PyQt5.QtWidgets import (
+    QAbstractItemView,
     QApplication,
+    QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -115,8 +142,13 @@ def to_relative(root: str, full_path: str) -> str:
 
 
 def to_absolute(root: str, rel_path: str) -> str:
-    """相对路径（'/' 分隔）-> 当前文件夹下的绝对路径。"""
-    return os.path.join(root, *rel_path.split("/"))
+    """相对路径（'/' 分隔）-> 当前文件夹下的绝对路径。
+
+    末尾用 normpath 统一分隔符：root 可能来自 Qt 对话框（'/' 分隔），
+    相对路径用 '\\' 拼接，不规范化会输出 'D:/a\\b' 这种混合形式，
+    复制到同步工具里容易引起歧义。
+    """
+    return os.path.normpath(os.path.join(root, *rel_path.split("/")))
 
 
 def reveal_in_explorer(path: str) -> bool:
@@ -188,6 +220,29 @@ def reveal_in_explorer(path: str) -> bool:
 # 二、扫描与持久化
 # ===========================================================================
 
+# 内容哈希的最大计算上限：超过此大小的文件跳过哈希，仅用大小/修改时间判定，
+# 避免为大体积网盘文件（如视频）读取整文件内容而拖慢扫描。512 MB 内均可接受。
+HASH_MAX_BYTES = 512 * 1024 * 1024
+
+
+def file_sha256(path: str, size: int) -> str:
+    """计算文件内容的 SHA-256 摘要，用于精确判定"修改"。
+
+    分块读取，内存占用恒定；超过 HASH_MAX_BYTES 或读取失败时返回空字符串，
+    此时对比逻辑会自动回退到"大小 + 修改时间"判定（不会导致整体失败）。
+    """
+    if size > HASH_MAX_BYTES:
+        return ""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
 def scan_folder(root: str) -> tuple[dict, list[str]]:
     """递归扫描文件夹。
 
@@ -219,12 +274,323 @@ def scan_folder(root: str) -> tuple[dict, list[str]]:
             except OSError as exc:
                 problems.append(f"无法读取文件：{full_path}（{exc}）")
                 continue
+            size = int(stat.st_size)
             entries[to_relative(root, full_path)] = {
                 "type": "file",
-                "size": int(stat.st_size),
+                "size": size,
                 "mtime": float(stat.st_mtime),
+                # 创建时间：Windows 下重命名 / 编辑内容都不会改变它，
+                # 因此是识别「改名并编辑了内容」这类变动的最可靠线索。
+                "ctime": float(stat.st_ctime),
+                # 内容哈希：空字符串表示超大文件/读取失败，对比时回退到大小+时间判定
+                "sha256": file_sha256(full_path, size),
             }
     return entries, problems
+
+
+# ---------------------------------------------------------------------------
+# 差异分析：识别「移动 / 重命名」
+# ---------------------------------------------------------------------------
+
+def safe_int(value, default: int = -1) -> int:
+    """把快照里的数值字段安全地转成 int（老数据可能是字符串或缺失）。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_float(value, default: float = 0.0) -> float:
+    """把快照里的数值字段安全地转成 float。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def diff_snapshots(history: dict, current: dict) -> dict:
+    """对比两份快照，把差异分成四类。
+
+    这是纯函数（不碰界面、不碰磁盘），方便单独测试。
+
+    关键设计：
+        传统做法只按「相对路径」做集合差集，一旦文件被改名或移动，
+        旧路径消失、新路径出现，就会被误报成「减少 + 新增」。
+        这里先用内容指纹在「新增文件」与「减少文件」之间做一对一配对：
+        指纹相同 = 同一个文件换了路径 → 归入 renamed（移动/重命名），
+        并从 added / removed 中扣除，避免重复报。
+
+    目录的处理：
+        目录本身没有内容指纹。若某个目录被整体改名/移动，其下所有文件
+        都会被配对成 renamed，于是可以根据这些文件的「旧父目录 → 新父目录」
+        关系投票，推断出目录级别的移动/重命名。
+
+    返回：
+        {
+          "added":    [(rel_path, meta), ...],        真正新增
+          "removed":  [(rel_path, meta), ...],        真正减少
+          "modified": [rel_path, ...],                同路径但内容变化
+          "renamed":  [(old_rel, new_rel, kind, content_changed), ...]
+                      移动/重命名，kind = file/dir，
+                      content_changed = 内容是否也被修改过
+        }
+    """
+    history_rel = set(history.keys())
+    current_rel = set(current.keys())
+
+    added_rel = current_rel - history_rel
+    removed_rel = history_rel - current_rel
+
+    # ---- 1. 同路径内容修改（原有逻辑） ----
+    modified: list[str] = []
+    for rel in current_rel & history_rel:
+        cur = current[rel]
+        old = history[rel]
+        if cur.get("type") != "file" or old.get("type", "file") != "file":
+            continue  # 目录没有「内容」概念
+        cur_hash = cur.get("sha256") or ""
+        old_hash = old.get("sha256") or ""
+        if cur_hash and old_hash:
+            changed = cur_hash != old_hash
+        else:
+            # 旧版快照 / 超大文件无哈希时回退到大小+修改时间
+            try:
+                changed = (cur.get("size") != old.get("size")
+                           or abs(float(cur.get("mtime", 0))
+                                  - float(old.get("mtime", 0))) > 1e-6)
+            except (TypeError, ValueError):
+                changed = cur.get("size") != old.get("size")
+        if changed:
+            modified.append(rel)
+
+    # ---- 2. 文件移动 / 重命名：多轮一对一配对 ----
+    # 配对结果是 (旧相对路径, 新相对路径, 内容是否也变了)：
+    #   内容没变 = 纯改名/移动；内容变了 = 改名后还编辑过。
+    #
+    # 判定原则：宁可少配（报成新增+减少），也不要乱配（把「删一个、建一个」
+    # 错报成重命名）。因此「创建时间相同」放在最前，它是 Windows 下
+    # 重命名/移动的固有特征（rename 不改变 ctime），证据最强；
+    # 「内容哈希相同」只作辅助，且必须满足额外条件才认可。
+    added_files = {r: current[r] for r in added_rel
+                   if current[r].get("type") == "file"}
+    removed_files = {r: history[r] for r in removed_rel
+                     if history[r].get("type", "file") == "file"}
+
+    matched_added: set[str] = set()
+    matched_removed: set[str] = set()
+    renamed_files: list[tuple[str, str, bool]] = []
+
+    def content_changed_between(old: dict, new: dict) -> bool:
+        """判断配对成功的这一对文件，内容是否也发生了变化。"""
+        old_hash = old.get("sha256") or ""
+        new_hash = new.get("sha256") or ""
+        if old_hash and new_hash:
+            return old_hash != new_hash
+        return (safe_int(old.get("size")) != safe_int(new.get("size"))
+                or abs(safe_float(old.get("mtime"))
+                       - safe_float(new.get("mtime"))) > 1e-6)
+
+    def take(old_rel: str, new_rel: str, changed: bool) -> None:
+        """登记一对配对结果（旧路径 -> 新路径）。"""
+        renamed_files.append((old_rel, new_rel, changed))
+        matched_added.add(new_rel)
+        matched_removed.add(old_rel)
+
+    def match_by_key(key_fn) -> None:
+        """按 key_fn(相对路径, 元信息) 生成的键，在未配对的增删文件间一对一配对。
+
+        同一个键下可能有多个文件（例如内容完全相同的副本），
+        排序后 zip 保证一对一，不会出现一个旧文件配多个新文件。
+        """
+        new_by_key: dict = defaultdict(list)
+        old_by_key: dict = defaultdict(list)
+        for rel, meta in added_files.items():
+            if rel in matched_added:
+                continue
+            key = key_fn(rel, meta)
+            if key is not None:
+                new_by_key[key].append(rel)
+        for rel, meta in removed_files.items():
+            if rel in matched_removed:
+                continue
+            key = key_fn(rel, meta)
+            if key is not None:
+                old_by_key[key].append(rel)
+        for key in sorted(set(old_by_key) & set(new_by_key), key=str):
+            for old_rel, new_rel in zip(sorted(old_by_key[key]),
+                                        sorted(new_by_key[key])):
+                if old_rel in matched_removed or new_rel in matched_added:
+                    continue
+                take(old_rel, new_rel,
+                     content_changed_between(removed_files[old_rel],
+                                             added_files[new_rel]))
+
+    def ctime_key(meta):
+        """创建时间键；缺失返回 None（老快照没有 ctime 字段）。"""
+        ctime = meta.get("ctime")
+        if not ctime:
+            return None
+        return round(safe_float(ctime), 2)
+
+    # 轮 1：创建时间 + 文件名相同 —— 纯改名（同一目录内改名）
+    match_by_key(lambda rel, m: (
+        ("ctime_name", ctime_key(m), posixpath.basename(rel))
+        if ctime_key(m) is not None else None))
+
+    # 轮 2：创建时间 + 大小相同 —— 改名后编辑了内容但文件大小没变
+    match_by_key(lambda rel, m: (
+        ("ctime_size", ctime_key(m), safe_int(m.get("size")))
+        if ctime_key(m) is not None else None))
+
+    # 轮 3：创建时间相同 —— 改名并编辑了内容。
+    # Windows 下重命名文件、编辑内容都不会改变创建时间(ctime)，
+    # 因此 ctime 一致是「同一个文件换了名字（并可能改了内容）」的强证据。
+    match_by_key(lambda rel, m: (
+        ("ctime", ctime_key(m)) if ctime_key(m) is not None else None))
+
+    # 轮 4：内容哈希相同 —— 纯移动 / 跨盘移动（内容原封不动）。
+    # 附加限制（缺一不可，否则「删一个 + 建一个」会被误判成重命名）：
+    #   a. 空文件（size 0）不参与：所有空文件的 SHA-256 都是同一个值，
+    #      没有任何身份信息，删掉一个空文件再建一个空文件必然「哈希相同」；
+    #   b. 两边都有创建时间却不同、文件名也不同 → 直接判为删除+新建。
+    #      同卷改名会保留 ctime，ctime 变了说明是两个不同时刻诞生的文件。
+    hash_removed: dict = defaultdict(list)
+    hash_added: dict = defaultdict(list)
+    for rel, meta in removed_files.items():
+        if rel in matched_removed:
+            continue
+        digest = meta.get("sha256") or ""
+        if digest and safe_int(meta.get("size"), 0) > 0:
+            hash_removed[digest].append(rel)
+    for rel, meta in added_files.items():
+        if rel in matched_added:
+            continue
+        digest = meta.get("sha256") or ""
+        if digest and safe_int(meta.get("size"), 0) > 0:
+            hash_added[digest].append(rel)
+
+    for digest in sorted(set(hash_removed) & set(hash_added)):
+        olds = sorted(hash_removed[digest])
+        news = sorted(hash_added[digest])
+
+        # 4a. 优先配同名文件：跨盘移动通常保留文件名
+        for old_rel in olds:
+            for new_rel in news:
+                if old_rel in matched_removed or new_rel in matched_added:
+                    continue
+                if posixpath.basename(old_rel) == posixpath.basename(new_rel):
+                    take(old_rel, new_rel, False)
+
+        # 4b. 剩下的是「文件名也变了」的情况：只有在一方缺少创建时间
+        #     （老版本快照）时才允许按内容配对，否则视为删除+新建。
+        for old_rel in olds:
+            if old_rel in matched_removed:
+                continue
+            old_ct = removed_files[old_rel].get("ctime")
+            for new_rel in news:
+                if new_rel in matched_added:
+                    continue
+                new_ct = added_files[new_rel].get("ctime")
+                if old_ct and new_ct:
+                    continue  # 两个不同时刻创建的文件，不是同一个
+                take(old_rel, new_rel, False)
+                break
+
+    # 轮 5：兼容更老的快照（没有 sha256 也没有 ctime）——
+    # 用「大小 + 修改时间完全相同」认定同一个文件。
+    match_by_key(lambda rel, m: (
+        ("legacy", safe_int(m.get("size")), round(safe_float(m.get("mtime")), 3))
+        if not m.get("sha256") and not m.get("ctime") else None))
+
+    # 轮 6：兼容老快照的「改名并编辑」——
+    # 旧文件在基线时刚建好，mtime ≈ 其创建时刻；改名并编辑后，
+    # 新文件保留原 ctime、mtime 变为编辑时刻，故两者应当非常接近。
+    # 只在旧记录缺 ctime 时使用，窗口收紧到 1 秒，避免误配。
+    for old_rel in list(removed_files):
+        if old_rel in matched_removed:
+            continue
+        old = removed_files[old_rel]
+        if old.get("ctime"):
+            continue
+        old_mtime = safe_float(old.get("mtime"))
+        if not old_mtime:
+            continue
+        for new_rel in sorted(added_files):
+            if new_rel in matched_added:
+                continue
+            new_ctime = safe_float(added_files[new_rel].get("ctime"))
+            if new_ctime and abs(old_mtime - new_ctime) <= 1.0:
+                take(old_rel, new_rel, True)
+                break
+
+    added_rel -= matched_added
+    removed_rel -= matched_removed
+
+    # ---- 3. 目录移动 / 重命名：由已配对文件的父目录关系推断 ----
+    old_dirs = {r for r in removed_rel if history[r].get("type") == "dir"}
+    new_dirs = {r for r in added_rel if current[r].get("type") == "dir"}
+    dir_votes: dict[tuple[str, str], int] = defaultdict(int)
+
+    for old_rel, new_rel, _content_changed in renamed_files:
+        old_parent = posixpath.dirname(old_rel)
+        new_parent = posixpath.dirname(new_rel)
+        # 逐级向上投票：A/sub/f.txt -> B/sub/f.txt 会同时投给
+        # (A/sub -> B/sub) 和 (A -> B)，覆盖「子目录移动」和「整目录改名」
+        while old_parent and new_parent and old_parent != "." and new_parent != ".":
+            if old_parent != new_parent:
+                if old_parent in old_dirs and new_parent in new_dirs:
+                    dir_votes[(old_parent, new_parent)] += 1
+            old_parent = posixpath.dirname(old_parent)
+            new_parent = posixpath.dirname(new_parent)
+
+    renamed_dirs: list[tuple[str, str]] = []
+    used_old_dirs: set[str] = set()
+    used_new_dirs: set[str] = set()
+
+    def take_dir(old_dir: str, new_dir: str) -> None:
+        renamed_dirs.append((old_dir, new_dir))
+        used_old_dirs.add(old_dir)
+        used_new_dirs.add(new_dir)
+        added_rel.discard(new_dir)
+        removed_rel.discard(old_dir)
+
+    # 第 1 轮：按文件投票，票数高的优先认定为目录移动
+    for (old_dir, new_dir), _votes in sorted(
+            dir_votes.items(), key=lambda kv: -kv[1]):
+        if old_dir in used_old_dirs or new_dir in used_new_dirs:
+            continue
+        take_dir(old_dir, new_dir)
+
+    # 第 2 轮：剩下的目录按「末级名字相同」配对。
+    # 覆盖「空文件夹被移动到别处」——里面没有文件可供投票，
+    # 但目录名没变，仍能可靠认定为移动。
+    old_by_name: dict[str, list[str]] = defaultdict(list)
+    new_by_name: dict[str, list[str]] = defaultdict(list)
+    for r in removed_rel:
+        if history[r].get("type") == "dir" and r not in used_old_dirs:
+            old_by_name[posixpath.basename(r)].append(r)
+    for r in added_rel:
+        if current[r].get("type") == "dir" and r not in used_new_dirs:
+            new_by_name[posixpath.basename(r)].append(r)
+    for name in sorted(set(old_by_name) & set(new_by_name)):
+        for old_dir, new_dir in zip(sorted(old_by_name[name]),
+                                    sorted(new_by_name[name])):
+            if old_dir == new_dir:
+                continue  # 路径相同不该出现在增删差集里，防御性跳过
+            if old_dir in used_old_dirs or new_dir in used_new_dirs:
+                continue
+            take_dir(old_dir, new_dir)
+
+    renamed = ([(old, new, "file", changed)
+                for old, new, changed in renamed_files]
+               + [(old, new, "dir", False) for old, new in renamed_dirs])
+
+    return {
+        "added": [(r, current[r]) for r in added_rel],
+        "removed": [(r, history[r]) for r in removed_rel],
+        "modified": modified,
+        "renamed": renamed,
+    }
 
 
 def load_database(path: str) -> tuple[dict, str | None]:
@@ -276,6 +642,18 @@ def save_database(path: str, data: dict) -> None:
         raise
 
 
+def backup_existing_data(path: str) -> str | None:
+    """把现有数据文件备份为 .bak，返回备份路径；无数据文件时返回 None。"""
+    if not os.path.exists(path):
+        return None
+    backup_path = path + ".bak"
+    try:
+        shutil.copy2(path, backup_path)
+        return backup_path
+    except OSError:
+        return None
+
+
 # ===========================================================================
 # 三、后台扫描线程（避免大文件夹扫描时界面卡死）
 # ===========================================================================
@@ -311,7 +689,7 @@ class ScanWorker(QThread):
 class ResultTextEdit(QPlainTextEdit):
     """结果展示框（只读），在纯文本基础上提供两项增强：
 
-    1. 支持按行范围着色：新增区块绿色、减少区块红色，更醒目；
+    1. 支持按行范围着色：新增绿、减少红、修改琥珀色，更醒目；
     2. 在可跳转条目行尾自绘一个"↗跳转"小按钮。按钮绘制在视口上，
        不写入文档，因此：
          - 复制结果始终是纯文本路径，不含任何按钮字符；
@@ -325,8 +703,11 @@ class ResultTextEdit(QPlainTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.on_jump_clicked = None            # 主窗口设置的跳转回调(传入行文本)
+        self.on_jump_clicked = None            # 主窗口设置的跳转回调(传入路径)
         self.jump_lines: set[int] = set()       # 需要显示跳转按钮的行号(0 基)
+        # 行号 -> 实际跳转路径。重命名行的文本是「旧路径 → 新路径」，
+        # 不能直接当路径用，因此用这个映射显式指定跳转到新路径。
+        self.jump_targets: dict[int, str] = {}
         self._button_rects: dict[int, QRect] = {}  # 行号 -> 按钮在视口中的矩形
         self._hover_line: int | None = None     # 当前悬停的按钮行，用于高亮反馈
         # 右侧预留一列宽度给跳转按钮，文字不会延伸到按钮下方被遮挡
@@ -397,8 +778,10 @@ class ResultTextEdit(QPlainTextEdit):
             line_no = self._hit_button(event.pos())
             if line_no is not None:
                 block = self.document().findBlockByNumber(line_no)
-                if block.isValid() and self.on_jump_clicked:
-                    self.on_jump_clicked(block.text())
+                target = self.jump_targets.get(
+                    line_no, block.text() if block.isValid() else "")
+                if target and self.on_jump_clicked:
+                    self.on_jump_clicked(target.strip())
                 return
         # 其他位置交给父类：正常的光标定位 / 文本选中
         super().mousePressEvent(event)
@@ -423,6 +806,244 @@ class ResultTextEdit(QPlainTextEdit):
         super().scrollContentsBy(dx, dy)
         self._button_rects = self._compute_button_rects()
         self.viewport().update()
+
+
+class HistoryManagerDialog(QDialog):
+    """历史记录管理窗口。
+
+    以表格列出某个已记录文件夹下的全部条目（文件/文件夹），支持：
+      · 按关键字过滤
+      · 勾选多条后删除单条 / 多条记录（不影响该文件夹的其他条目，
+        也不影响其他文件夹）
+      · 删除时自动备份数据文件，并原子写回，防止误删或写坏
+    """
+
+    def __init__(self, parent=None, current_folder: str = ""):
+        super().__init__(parent)
+        self.setWindowTitle("管理历史记录")
+        self.setMinimumSize(920, 560)
+        self.db_path = data_file_path()
+        self.current_folder = current_folder
+        self.database: dict = {}
+        self.warning: str | None = None
+
+        self._build_ui()
+        self._load_database()
+        self._reload_folders()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # ---- 顶部：文件夹选择 ----
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("已记录的文件夹："))
+        self.folder_combo = QComboBox()
+        self.folder_combo.setMinimumWidth(360)
+        self.folder_combo.currentIndexChanged.connect(self._on_folder_changed)
+        top.addWidget(self.folder_combo, 1)
+        root.addLayout(top)
+
+        # ---- 中部：过滤 + 统计 ----
+        mid = QHBoxLayout()
+        mid.setSpacing(8)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText("输入关键字过滤路径（留空显示全部）")
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        mid.addWidget(self.filter_edit, 1)
+        self.stat_label = QLabel("")
+        self.stat_label.setMinimumWidth(220)
+        mid.addWidget(self.stat_label)
+        root.addLayout(mid)
+
+        # ---- 表格 ----
+        self.table = QTableWidget()
+        self.table.setColumnCount(6)
+        self.table.setHorizontalHeaderLabels(
+            ["相对路径", "类型", "大小(字节)", "修改时间", "创建时间", "内容哈希"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in range(1, 6):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.table.setSortingEnabled(True)
+        root.addWidget(self.table, 1)
+
+        # ---- 底部按钮 ----
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+        self.btn_select_all = QPushButton("全选")
+        self.btn_select_all.clicked.connect(self.table.selectAll)
+        self.btn_clear_sel = QPushButton("取消选择")
+        self.btn_clear_sel.clicked.connect(self.table.clearSelection)
+        self.btn_delete = QPushButton("删除选中记录")
+        self.btn_delete.setObjectName("danger")
+        self.btn_delete.clicked.connect(self._delete_selected)
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.clicked.connect(self.accept)
+        bottom.addWidget(self.btn_select_all)
+        bottom.addWidget(self.btn_clear_sel)
+        bottom.addStretch(1)
+        bottom.addWidget(self.btn_delete)
+        bottom.addWidget(self.btn_close)
+        root.addLayout(bottom)
+
+        if self.warning:
+            warn = QLabel("⚠ " + self.warning)
+            warn.setWordWrap(True)
+            warn.setObjectName("warningLabel")
+            root.addWidget(warn)
+
+    # ---------------- 数据加载 ----------------
+    def _load_database(self) -> None:
+        self.database, self.warning = load_database(self.db_path)
+
+    def _reload_folders(self) -> None:
+        """重新填充文件夹下拉框，并尽量保持当前选中项。"""
+        folders = list(self.database.get("folders", {}).keys())
+        self.folder_combo.blockSignals(True)
+        self.folder_combo.clear()
+        if not folders:
+            self.folder_combo.addItem("（暂无历史记录）", "")
+        else:
+            for key in folders:
+                display = self.database["folders"][key].get("display_path", key)
+                self.folder_combo.addItem(f"{display}   [{key}]", key)
+            # 默认选中当前正在处理的文件夹
+            target = folder_key(self.current_folder) if self.current_folder else ""
+            if target in folders:
+                self.folder_combo.setCurrentIndex(folders.index(target))
+        self.folder_combo.blockSignals(False)
+        self._on_folder_changed()
+
+    def _current_key(self) -> str:
+        return self.folder_combo.currentData() or ""
+
+    def _on_folder_changed(self) -> None:
+        key = self._current_key()
+        entry = self.database.get("folders", {}).get(key)
+        files = entry.get("files", {}) if isinstance(entry, dict) else {}
+
+        self.table.setSortingEnabled(False)
+        self.table.setRowCount(len(files))
+        for row, (rel, meta) in enumerate(sorted(files.items())):
+            if not isinstance(meta, dict):
+                meta = {}
+            is_dir = meta.get("type") == "dir"
+            values = [
+                rel,
+                "文件夹" if is_dir else "文件",
+                "-" if is_dir else str(meta.get("size", "")),
+                "-" if is_dir else self._fmt_time(meta.get("mtime")),
+                "-" if is_dir else self._fmt_time(meta.get("ctime")),
+                (meta.get("sha256") or "")[:16],
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setData(Qt.UserRole, rel)  # 和删除用的相对路径绑定
+                self.table.setItem(row, col, item)
+        self.table.setSortingEnabled(True)
+        self._update_stat()
+
+    @staticmethod
+    def _fmt_time(ts) -> str:
+        if not ts:
+            return "-"
+        try:
+            return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError, OSError):
+            return "-"
+
+    def _apply_filter(self) -> None:
+        text = self.filter_edit.text().strip().lower()
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is None:
+                continue
+            match = not text or text in item.text().lower()
+            self.table.setRowHidden(row, not match)
+        self._update_stat()
+
+    def _update_stat(self) -> None:
+        key = self._current_key()
+        entry = self.database.get("folders", {}).get(key)
+        total = len(entry.get("files", {})) if isinstance(entry, dict) else 0
+        visible = sum(1 for r in range(self.table.rowCount())
+                      if not self.table.isRowHidden(r))
+        selected = len(self.table.selectionModel().selectedRows())
+        self.stat_label.setText(f"记录 {total} 条 / 显示 {visible} / 选中 {selected}")
+
+    # ---------------- 删除 ----------------
+    def _delete_selected(self) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            QMessageBox.information(self, "未选择", "请先在表格中选择要删除的记录。")
+            return
+        key = self._current_key()
+        entry = self.database.get("folders", {}).get(key)
+        if not isinstance(entry, dict):
+            return
+        files = entry.get("files", {})
+        rels = []
+        for idx in rows:
+            item = self.table.item(idx.row(), 0)
+            if item:
+                rel = item.data(Qt.UserRole)
+                if rel in files:
+                    rels.append(rel)
+        if not rels:
+            return
+
+        names = "\n".join("  · " + r for r in rels[:10])
+        if len(rels) > 10:
+            names += f"\n  …… 共 {len(rels)} 条"
+        reply = QMessageBox.question(
+            self, "确认删除记录",
+            f"将从历史记录中删除以下 {len(rels)} 条记录：\n{names}\n\n"
+            "只影响这些条目，不会删除磁盘上的实际文件，也不影响其他记录。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        for rel in rels:
+            files.pop(rel, None)
+        # 同步维护 dirs 列表与计数，保持数据自洽
+        entry["dirs"] = sorted(
+            k for k, v in files.items()
+            if isinstance(v, dict) and v.get("type") == "dir")
+        entry["file_count"] = sum(
+            1 for v in files.values()
+            if isinstance(v, dict) and v.get("type") == "file")
+        entry["dir_count"] = len(entry["dirs"])
+
+        try:
+            backup_existing_data(self.db_path)
+            save_database(self.db_path, self.database)
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "保存失败",
+                f"删除记录时保存失败：\n{type(exc).__name__}: {exc}")
+            self._load_database()
+            return
+
+        self._on_folder_changed()
+        self._apply_filter()
+        self.set_status_message(f"已删除 {len(rels)} 条历史记录。")
+
+    def set_status_message(self, text: str) -> None:
+        """把操作结果提示给父窗口状态栏（若可用），否则弹窗提示。"""
+        parent = self.parent()
+        if parent and hasattr(parent, "set_status"):
+            parent.set_status(text)
+        else:
+            self.stat_label.setText(text)
 
 
 class FolderDiffApp(QWidget):
@@ -472,6 +1093,12 @@ class FolderDiffApp(QWidget):
         tip = QLabel("把文件夹拖进窗口即可开始")
         tip.setObjectName("headerTip")
         hl.addWidget(tip)
+        # 顶端栏：历史记录管理入口
+        self.btn_manage_history = QPushButton("📚 管理历史记录")
+        self.btn_manage_history.setObjectName("headerBtn")
+        self.btn_manage_history.setToolTip("查看已记录的条目，并按条删除而不影响其他记录")
+        self.btn_manage_history.clicked.connect(self.open_history_manager)
+        hl.addWidget(self.btn_manage_history)
         root.addWidget(header)
 
         # ---- 目标文件夹卡片 ----
@@ -504,7 +1131,7 @@ class FolderDiffApp(QWidget):
         self.btn_scan.clicked.connect(self.scan_and_record)
         self.btn_compare = QPushButton("⇄  对比差异")
         self.btn_compare.setObjectName("primary")
-        self.btn_compare.setToolTip("与历史快照对比，列出新增和减少的文件")
+        self.btn_compare.setToolTip("与历史快照对比，列出新增、减少和修改的文件")
         self.btn_compare.clicked.connect(self.compare)
         button_row.addWidget(self.btn_scan)
         button_row.addWidget(self.btn_compare)
@@ -536,7 +1163,9 @@ class FolderDiffApp(QWidget):
         legend = QLabel(
             '<span style="color:#277a3b">● 新增</span>　'
             '<span style="color:#c53030">● 减少</span>　'
-            '<span style="color:#2b6cb0">↗ 可跳转</span>'
+            '<span style="color:#b7791f">● 修改</span>　'
+            '<span style="color:#2b6cb0">● 移动/重命名</span>　'
+            '<span style="color:#1b4f8a">↗ 可跳转</span>'
         )
         legend.setObjectName("legend")
         result_head.addStretch(1)
@@ -552,7 +1181,7 @@ class FolderDiffApp(QWidget):
         self.result_box.setFont(mono)
         self.result_box.setPlaceholderText(
             "① 选择或拖入文件夹 → ② 点击【扫描并记录】建立基线\n"
-            "③ 文件夹内容变化后 → 点击【对比差异】查看新增 / 减少列表")
+            "③ 文件夹内容变化后 → 点击【对比差异】查看新增 / 减少 / 修改列表")
         self.result_box.on_jump_clicked = self.open_and_select_folder
         rcard.addWidget(self.result_box, 1)
         root.addWidget(result_card, 1)
@@ -588,6 +1217,12 @@ class FolderDiffApp(QWidget):
                 color:#dbe9f8; font-size:11px; background:#1e4b7d;
                 border-radius:12px; padding:4px 12px;
             }
+            QPushButton#headerBtn {
+                background:#2b6cb0; color:white; border:1px solid #4a90d9;
+                border-radius:14px; padding:5px 14px; font-size:11px;
+            }
+            QPushButton#headerBtn:hover { background:#3a7fc4; }
+            QLabel#warningLabel { color:#b7791f; font-size:11px; }
             QFrame#card {
                 background:white; border:1px solid #dfe6ee; border-radius:10px;
             }
@@ -641,19 +1276,34 @@ class FolderDiffApp(QWidget):
     def set_result(self, text: str) -> None:
         # 每次刷新文本都清空旧的跳转按钮行，避免旧状态残留
         self.result_box.jump_lines.clear()
+        self.result_box.jump_targets.clear()
         self.result_box.setPlainText(text)
 
-    def colorize_lines(self, green_lines=None, red_lines=None) -> None:
-        """给指定行号(0 基)的文本着色：新增用绿色、减少用红色。
+    def colorize_lines(self, green_lines=None, red_lines=None,
+                       amber_lines=None, blue_lines=None) -> None:
+        """给指定行号(0 基)的文本着色：新增绿、减少红、修改琥珀、移动蓝。
 
         通过 QTextCursor 选中整行后设置字符格式，不影响纯文本内容，
         因此"复制全部结果"拿到的仍是无格式纯文本路径。
         """
         green_lines = green_lines or []
         red_lines = red_lines or []
+        amber_lines = amber_lines or []
+        blue_lines = blue_lines or []
         doc = self.result_box.document()
+
+        # 先把整个文档重置为默认黑色，避免上一次对比的残留格式
+        # 或因换行符继承导致的"提示/说明文字跟着变色"。
+        black_fmt = QTextCharFormat()
+        black_fmt.setForeground(QColor("#000000"))
+        full = QTextCursor(doc)
+        full.select(QTextCursor.Document)
+        full.setCharFormat(black_fmt)
+
         for color, line_nos in ((QColor("#277a3b"), green_lines),
-                                (QColor("#c53030"), red_lines)):
+                                (QColor("#c53030"), red_lines),
+                                (QColor("#b7791f"), amber_lines),
+                                (QColor("#2b6cb0"), blue_lines)):
             fmt = QTextCharFormat()
             fmt.setForeground(color)
             for line_no in line_nos:
@@ -661,9 +1311,12 @@ class FolderDiffApp(QWidget):
                 if not block.isValid():
                     continue
                 cursor = QTextCursor(doc)
-                # 显式选中从行首到行尾（含换行符），确保整行格式被覆盖
-                cursor.setPosition(block.position())
-                cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                # 只选中行内的可见字符，不含结尾换行符——
+                # 否则换行符会继承颜色，导致紧邻的说明/提示行串色。
+                start = block.position()
+                end = start + max(block.length() - 1, 0)
+                cursor.setPosition(start)
+                cursor.setPosition(end, QTextCursor.KeepAnchor)
                 cursor.setCharFormat(fmt)
 
     def open_and_select_folder(self, line_text: str) -> None:
@@ -857,11 +1510,14 @@ class FolderDiffApp(QWidget):
 
     # -------------------------------------------------- 对比差异 ---------
     def do_compare(self, current_entries: dict, problems: list[str]) -> None:
-        """以相对路径为基准对比当前快照与历史快照。
+        """对比当前快照与历史快照，输出新增 / 减少 / 修改 / 移动重命名。
 
-        文件与文件夹（含空文件夹）统一参与对比：
-        新增 = 当前有、历史无；减少 = 历史有、当前无。
-        输出时每个条目独占一行，均为可直接复制的完整绝对路径。
+        分类逻辑由纯函数 diff_snapshots 完成：
+          - 同路径内容变化        → 修改
+          - 新增/减少间指纹相同    → 移动/重命名（从新增、减少中扣除）
+          - 其余                  → 新增 / 减少
+        每条输出均为完整绝对路径；重命名行显示「旧路径 → 新路径」，
+        其【↗ 跳转】按钮定位到新路径。
         """
         db_path = data_file_path()
         database, warning = load_database(db_path)
@@ -878,24 +1534,39 @@ class FolderDiffApp(QWidget):
             return
 
         history_entries: dict = entry["files"]
-        # 兼容旧版快照：旧格式的值没有 "type" 字段，一律当作文件
-        history_rel = set(history_entries.keys())
-        current_rel = set(current_entries.keys())
+        diff = diff_snapshots(history_entries, current_entries)
 
-        added_rel = current_rel - history_rel
-        removed_rel = history_rel - current_rel
+        # 排序便于人工核对 / 复制：保留类型以区分文件与文件夹
+        def sorted_items(pairs):
+            return sorted(
+                ((to_absolute(self.folder, rel), meta.get("type"))
+                 for rel, meta in pairs),
+                key=lambda item: item[0].lower(),
+            )
 
-        # 排序方便人工核对 / 复制：保留 (绝对路径, 类型) 以便区分文件与文件夹
-        added_items = sorted(
-            ((to_absolute(self.folder, rel), current_entries[rel].get("type"))
-             for rel in added_rel),
-            key=lambda item: item[0].lower(),
+        added_items = sorted_items(diff["added"])
+        removed_items = sorted_items(diff["removed"])
+        modified_items = sorted(
+            (to_absolute(self.folder, rel) for rel in diff["modified"]),
+            key=lambda path: path.lower(),
         )
-        removed_items = sorted(
-            ((to_absolute(self.folder, rel), history_entries[rel].get("type"))
-             for rel in removed_rel),
-            key=lambda item: item[0].lower(),
+        # 重命名按「新路径」排序，便于在结果里找目标位置
+        renamed_items = sorted(
+            ((to_absolute(self.folder, old), to_absolute(self.folder, new),
+              kind, changed)
+             for old, new, kind, changed in diff["renamed"]),
+            key=lambda item: item[1].lower(),
         )
+
+        # 「又改又移」的文件：内容确实变了，必须同时出现在修改列表里，
+        # 否则用户会误以为它内容没变、无需重新同步。这里用「新路径」加入。
+        moved_and_changed = [
+            new for _old, new, kind, changed in renamed_items
+            if kind == "file" and changed
+        ]
+        modified_all = list(dict.fromkeys(
+            list(modified_items) + moved_and_changed))  # 去重且保持顺序
+
         added = [path for path, _ in added_items]
         removed = [path for path, _ in removed_items]
 
@@ -904,6 +1575,8 @@ class FolderDiffApp(QWidget):
         removed_files = sum(1 for _, kind in removed_items if kind == "file")
         added_dirs = len(added_items) - added_files
         removed_dirs = len(removed_items) - removed_files
+        renamed_file_count = sum(1 for _, _, kind, _ in renamed_items if kind == "file")
+        renamed_dir_count = len(renamed_items) - renamed_file_count
 
         last_scan = str(entry.get("last_scan", "")).replace("T", " ")
         lines = [
@@ -920,7 +1593,11 @@ class FolderDiffApp(QWidget):
 
         # 记录各区块标题与条目的行号(0 基)，供着色与跳转按钮使用
         green_lines = [len(lines) - 1]        # 新增标题行
-        jump_lines: set[int] = set()           # 每条新增条目都显示"↗跳转"按钮
+        red_lines: list[int] = []
+        amber_lines: list[int] = []
+        blue_lines: list[int] = []
+        jump_lines: set[int] = set()
+
         if added_items:
             for path, _kind in added_items:
                 line_no = len(lines)
@@ -931,11 +1608,47 @@ class FolderDiffApp(QWidget):
             lines.append("（无）")
 
         lines += ["", f"【减少文件列表】（{len(removed)} 个：{removed_files} 文件 / {removed_dirs} 文件夹）"]
-        red_lines = [len(lines) - 1]          # 减少标题行
+        red_lines.append(len(lines) - 1)
         if removed_items:
-            for _path, _kind in removed_items:
+            for path, _kind in removed_items:
                 red_lines.append(len(lines))
-                lines.append(_path)
+                lines.append(path)
+        else:
+            lines.append("（无）")
+
+        # 建立「新路径 -> 旧路径」映射，用于在修改列表里标注又改又移的条目
+        moved_changed_map = {
+            new: old for old, new, kind, changed in renamed_items
+            if kind == "file" and changed
+        }
+        lines += ["", f"【修改文件列表】（{len(modified_all)} 个：内容变化的文件）"]
+        amber_lines.append(len(lines) - 1)
+        if modified_all:
+            for path in modified_all:
+                line_no = len(lines)
+                amber_lines.append(line_no)
+                jump_lines.add(line_no)
+                old_path = moved_changed_map.get(path)
+                if old_path:
+                    # 又改又移：在修改列表里标明它是从哪个路径移过来的
+                    lines.append(f"{path}   ※由 {old_path} 移动/改名")
+                else:
+                    lines.append(path)
+        else:
+            lines.append("（无）")
+
+        # 移动/重命名放最后：一行同时给出旧、新路径，跳转按钮定位到新路径
+        lines += ["", f"【移动 / 重命名列表】（{len(renamed_items)} 个："
+                      f"{renamed_file_count} 文件 / {renamed_dir_count} 文件夹）"]
+        blue_lines.append(len(lines) - 1)
+        if renamed_items:
+            for old_path, new_path, _kind, changed in renamed_items:
+                line_no = len(lines)
+                blue_lines.append(line_no)
+                jump_lines.add(line_no)
+                # content_changed=True 表示改名的同时还编辑了内容
+                suffix = "   ※改名并编辑" if changed else ""
+                lines.append(f"{old_path}  →  {new_path}{suffix}")
         else:
             lines.append("（无）")
 
@@ -946,15 +1659,30 @@ class FolderDiffApp(QWidget):
                 lines.append(f"    …… 其余 {len(problems) - 10} 项已省略")
         if warning:
             lines += ["", "⚠ " + warning]
-        lines += ["", "提示：绿色为新增、红色为减少；点新增条目右侧的【↗ 跳转】按钮可在资源管理器中定位并选中；"
-                      "每行均为完整绝对路径，可直接复制用于网盘同步任务。"]
+        lines += [
+            "",
+            "提示：绿色新增、红色减少、琥珀色修改、蓝色移动/重命名；"
+            "「又改又移」的文件会同时出现在【修改】和【移动/重命名】两个列表，"
+            "便于确认哪些内容需要重新同步；"
+            "点条目右侧的【↗ 跳转】按钮可在资源管理器中定位并选中（重命名行定位到新路径）；"
+            "每行均为完整绝对路径，可直接复制用于同步任务。",
+        ]
 
         self.set_result("\n".join(lines))
-        # 应用颜色（set_result 会先清空按钮行集合，因此这里在之后设置）
-        self.colorize_lines(green_lines=green_lines, red_lines=red_lines)
+        # 重命名行文本是「旧 → 新」，必须显式给出跳转目标为新路径。
+        # blue_lines[0] 是标题行，其后依次对应 renamed_items。
+        for offset, (_old, new_path, _kind, _changed) in enumerate(renamed_items, start=1):
+            self.result_box.jump_targets[blue_lines[offset]] = new_path
+        self.colorize_lines(
+            green_lines=green_lines, red_lines=red_lines,
+            amber_lines=amber_lines, blue_lines=blue_lines,
+        )
         self.result_box.jump_lines = jump_lines
         self.result_box.viewport().update()  # 触发重绘，画出跳转按钮
-        self.set_status(f"对比完成：新增 {len(added)} 项，减少 {len(removed)} 项")
+        self.set_status(
+            f"对比完成：新增 {len(added)}、减少 {len(removed)}、"
+            f"修改 {len(modified_all)}、移动/重命名 {len(renamed_items)} 项"
+        )
 
     # -------------------------------------------------- 复制 / 清空 -----
     def copy_result(self) -> None:
@@ -968,6 +1696,12 @@ class FolderDiffApp(QWidget):
     def clear_result(self) -> None:
         self.result_box.clear()
         self.set_status("结果已清空。")
+
+    # -------------------------------------------------- 管理历史记录 -----
+    def open_history_manager(self) -> None:
+        """打开历史记录管理窗口，查看并按条删除记录。"""
+        dlg = HistoryManagerDialog(self, current_folder=self.folder)
+        dlg.exec_()
 
     # -------------------------------------------------- 删除历史记录 -----
     def delete_all_history(self) -> None:
