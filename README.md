@@ -6,7 +6,7 @@
 
 基于 Python + PyQt5 开发，可打包为**无需额外运行环境的单文件 exe**。
 
-**当前版本：v1.5.2**（[下载最新 exe](https://github.com/yuli032/folder-diff-tool/releases/latest) · [全部版本](https://github.com/yuli032/folder-diff-tool/releases)）
+**当前版本：v1.7.0**（[下载最新 exe](https://github.com/yuli032/folder-diff-tool/releases/latest) · [全部版本](https://github.com/yuli032/folder-diff-tool/releases)）
 
 ## 功能特性
 
@@ -29,7 +29,7 @@
 
 ### 方式一：下载 exe（推荐）
 
-前往 [Releases 页面](https://github.com/yuli032/folder-diff-tool/releases) 下载 v1.5.2 的 exe 附件（`FolderDiff-v1.5.2-win.exe`），双击即可运行，**无需安装 Python 或任何依赖**。
+前往 [Releases 页面](https://github.com/yuli032/folder-diff-tool/releases) 下载 v1.7.0 的 exe 附件（`FolderDiff-v1.7.0-win.exe`），双击即可运行，**无需安装 Python 或任何依赖**。
 
 首次运行时 Windows 若提示 SmartScreen，选择「更多信息」→「仍要运行」。
 
@@ -54,7 +54,17 @@ python main.py
 
 - **判定方式**：优先比较文件的 SHA-256 内容哈希，所以哪怕只改了内容、修改时间没变，也能查出来；反过来只碰了一下时间戳但内容没变，不会误报。
 - **兼容性**：v1.2 及更早的快照没有哈希字段，升级后首次对比会自动回退到「大小 + 修改时间」判定，此时纯时间戳变化可能被报为修改。再扫描一次建立新基线后即恢复哈希精确判定。
-- **大文件**：超过 512 MB 的文件不计算哈希（避免拖慢扫描），同样回退到「大小 + 修改时间」判定。
+- **大文件 / 视频**：普通文件超过 64 MB、视频文件（mp4/mkv/mov/avi 等）超过 16 MB，改用「头 / 25% / 50% / 75% / 尾各 256 KB + 文件大小」的 5 点采样哈希，不再读取整个文件；几十 GB 的视频也只读取约 1.25 MB，耗时与体积无关。采样哈希（`sample5`）与全文哈希分开记录，升级后首次扫描建立新基线，不会与旧版采样哈希互相误判。
+
+### 扫描性能（v1.7）
+
+- 窗口标题和顶部品牌条直接显示版本号（`v1.7.0`），分享 exe 时一眼可辨
+
+- 扫描在后台线程进行，界面保持响应；扫描期间顶栏出现「■ 取消扫描」，可随时中止且不修改历史记录
+- 状态栏实时显示「已处理 N 个文件」
+- 文件的大小 / 修改时间 / 创建时间都没变时，直接复用上次快照的哈希，**完全不打开文件**——同一大文件夹第二次扫描几乎瞬时
+- 需要重新哈希的文件用 8 线程并行读取，重叠磁盘 I/O 等待
+- 结果区只绘制可见范围内的跳转按钮、连续同色行合并着色，几千条结果也不卡
 
 ### 关于「移动/重命名」检测
 
@@ -105,6 +115,7 @@ python -m PyInstaller --onefile --windowed --clean --noconfirm ^
 | `version_info.txt` | exe 版本资源信息 |
 | `_test_diff.py` | 差异分类逻辑回归测试（`python _test_diff.py`） |
 | `_test_history_manager.py` | 历史记录管理功能测试（`python _test_history_manager.py`） |
+| `_test_perf.py` | 扫描性能与哈希缓存回归测试（`python _test_perf.py`） |
 | `LICENSE` | MIT 许可证 |
 
 ## 许可证

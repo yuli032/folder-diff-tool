@@ -32,6 +32,9 @@
 
     8. 顶端栏「管理历史记录」：表格展示已记录条目，支持过滤、按条删除，
        删除只影响选中条目，不波及其他记录与其他文件夹。
+    9. 大文件夹性能（v1.6）：未变化文件复用上次哈希（不打开文件），
+       需重算的文件并行读取，超大文件用头尾采样哈希；扫描线程可取消，
+       状态栏显示进度；结果区只绘制可见按钮、合并连续着色行。
 
 运行方式：
     源码运行：  python main.py
@@ -78,6 +81,7 @@ from PyQt5.QtWidgets import (
 # 全局常量
 # ---------------------------------------------------------------------------
 APP_NAME = "文件夹变化对比器"
+VERSION = "1.7.0"                            # 程序版本：窗口标题与顶部品牌条同步显示
 DATA_FILENAME = "folder_diff_records.json"   # 历史快照数据文件
 SCHEMA_VERSION = 1                           # 数据结构版本，便于以后升级兼容
 
@@ -220,42 +224,107 @@ def reveal_in_explorer(path: str) -> bool:
 # 二、扫描与持久化
 # ===========================================================================
 
-# 内容哈希的最大计算上限：超过此大小的文件跳过哈希，仅用大小/修改时间判定，
-# 避免为大体积网盘文件（如视频）读取整文件内容而拖慢扫描。512 MB 内均可接受。
-HASH_MAX_BYTES = 512 * 1024 * 1024
+# 哈希策略（v1.7 增强）：
+#   - 普通小文件读全文；
+#   - 普通大文件（>64 MB）和视频文件（>16 MB）使用「多点采样」：
+#     固定读取头 / 1/4 / 1/2 / 3/4 / 尾各 256 KB，并混入文件大小。
+#   视频常有几十 GB，逐字节哈希 impossible；多点采样让耗时与文件体积无关，
+#   同时比旧的「只采头尾」更能发现视频中段被剪辑 / 替换的情况。
+HASH_MAX_BYTES = 64 * 1024 * 1024          # 普通文件超过 64 MB 改用采样
+MEDIA_HASH_MAX_BYTES = 16 * 1024 * 1024    # 视频文件超过 16 MB 就改用采样
+SAMPLE_WINDOW = 256 * 1024                 # 每个采样点读取 256 KB
+SAMPLE_POINTS = 5                          # 头 / 1/4 / 1/2 / 3/4 / 尾
+HASH_KIND_SAMPLE = "sample5"               # 与老版 sample 区分，避免升级后误报
+VIDEO_EXTENSIONS = frozenset({
+    "mp4", "m4v", "mov", "mkv", "avi", "wmv", "flv", "webm",
+    "mpg", "mpeg", "3gp", "ts", "m2ts", "mts", "vob", "rm",
+    "rmvb", "asf", "ogv", "divx", "f4v", "mpeg4",
+})
+HASH_WORKERS = min(8, (os.cpu_count() or 4))  # 并行读文件，重叠 I/O 等待
 
 
-def file_sha256(path: str, size: int) -> str:
-    """计算文件内容的 SHA-256 摘要，用于精确判定"修改"。
+class ScanCancelled(Exception):
+    """用户在扫描完成前主动取消。"""
 
-    分块读取，内存占用恒定；超过 HASH_MAX_BYTES 或读取失败时返回空字符串，
-    此时对比逻辑会自动回退到"大小 + 修改时间"判定（不会导致整体失败）。
+
+def is_video_file(path: str) -> bool:
+    """按扩展名判断是否是视频文件（大小写不敏感）。"""
+    return os.path.splitext(path)[1].lower().lstrip(".") in VIDEO_EXTENSIONS
+
+
+def compute_file_hash(path: str, size: int) -> tuple[str, str]:
+    """返回 (摘要, 类型)。类型 = full（全文）/ sample5（多点采样）/ ''（失败）。
+
+    采样摘要混入文件大小，并均匀覆盖文件头、多个中段位置与文件尾：
+    耗时固定（约 1.25 MB 读取量），与视频/大文件的实际体积无关。
     """
-    if size > HASH_MAX_BYTES:
-        return ""
     digest = hashlib.sha256()
     try:
         with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
+            use_sample = (size > HASH_MAX_BYTES
+                          or (is_video_file(path) and size > MEDIA_HASH_MAX_BYTES))
+            if not use_sample:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                return digest.hexdigest(), "full"
+
+            # 多点采样：头 / 25% / 50% / 75% / 尾部，各读固定窗口。
+            # 用 (size - window) 计算偏移，避免文件大小小于窗口时越界。
+            digest.update(b"sample5:" + str(size).encode("ascii"))
+            span = max(0, size - SAMPLE_WINDOW)
+            seen_offsets: set[int] = set()
+            for point in range(SAMPLE_POINTS):
+                offset = span if point == SAMPLE_POINTS - 1 else (
+                    span * point // (SAMPLE_POINTS - 1))
+                if offset in seen_offsets:
+                    continue  # 文件比采样窗口还小时只读一次，避免重复 I/O
+                seen_offsets.add(offset)
+                handle.seek(offset)
+                digest.update(handle.read(SAMPLE_WINDOW))
+            return digest.hexdigest(), HASH_KIND_SAMPLE
     except OSError:
-        return ""
-    return digest.hexdigest()
+        return "", ""
 
 
-def scan_folder(root: str) -> tuple[dict, list[str]]:
+def file_sha256(path: str, size: int) -> str:
+    """兼容旧调用的全文哈希入口；新代码请用 compute_file_hash。"""
+    return compute_file_hash(path, size)[0]
+
+
+def _hash_kind(meta: dict) -> str:
+    """读取条目的哈希类型；老快照没有该字段，按 full 处理。"""
+    kind = meta.get("hash_kind") or ""
+    if kind:
+        return kind
+    return "full" if meta.get("sha256") else ""
+
+
+def scan_folder(root: str, previous_entries: dict | None = None,
+                progress=None, is_cancelled=None) -> tuple[dict, list[str]]:
     """递归扫描文件夹。
 
-    返回 ({相对路径: 元信息}, 无法访问项列表)：
-      - 文件条目：值为 {"type": "file", "size": ..., "mtime": ...}
-      - 目录条目（含空目录）：值为 {"type": "dir"}
-        根目录自身不入记录（它是对比基准）。
+    性能优化（v1.6）：
+      1. 只做一次 stat；文件的 (size, mtime, ctime) 与上次快照完全一致时，
+         直接复用上次的哈希，完全不打开文件——重复扫描同一大文件夹几乎是瞬时的；
+      2. 需要哈希的文件用线程池并行读取，重叠磁盘 I/O 等待；
+      3. 超大文件 / 视频改用固定 5 点采样哈希，不再整文件读取。
 
-    这样空文件夹也会被快照并参与对比，能检出空目录的新增与删除。
-    权限不足、文件被占用等异常不会导致整体失败。
+    previous_entries: 上一次快照的 {相对路径: 元信息}，用于复用哈希。
+    progress:         可选回调 progress(已处理文件数)，用于界面进度提示。
+    is_cancelled:     可选回调，返回 True 时中止扫描（抛 ScanCancelled）。
+
+    返回 ({相对路径: 元信息}, 无法访问项列表)：
+      - 文件条目：{"type":"file", "size", "mtime", "ctime", "sha256", "hash_kind"}
+      - 目录条目（含空目录）：{"type": "dir"}
+        根目录自身不入记录（它是对比基准）。
     """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     entries: dict[str, dict] = {}
     problems: list[str] = []
+    previous_entries = previous_entries or {}
+    pending: list[tuple[str, str, int]] = []   # 需要重新算哈希的文件
+    stat_count = 0
 
     def on_walk_error(err: OSError) -> None:
         name = getattr(err, "filename", "") or ""
@@ -264,6 +333,8 @@ def scan_folder(root: str) -> tuple[dict, list[str]]:
     # followlinks=False：不跟随符号链接目录，避免循环递归
     for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error,
                                                   followlinks=False):
+        if is_cancelled and is_cancelled():
+            raise ScanCancelled()
         # 记录所有子目录（包括没有任何文件的空目录）
         for name in dirnames:
             entries[to_relative(root, os.path.join(dirpath, name))] = {"type": "dir"}
@@ -275,16 +346,49 @@ def scan_folder(root: str) -> tuple[dict, list[str]]:
                 problems.append(f"无法读取文件：{full_path}（{exc}）")
                 continue
             size = int(stat.st_size)
-            entries[to_relative(root, full_path)] = {
-                "type": "file",
-                "size": size,
-                "mtime": float(stat.st_mtime),
-                # 创建时间：Windows 下重命名 / 编辑内容都不会改变它，
-                # 因此是识别「改名并编辑了内容」这类变动的最可靠线索。
-                "ctime": float(stat.st_ctime),
-                # 内容哈希：空字符串表示超大文件/读取失败，对比时回退到大小+时间判定
-                "sha256": file_sha256(full_path, size),
-            }
+            mtime = float(stat.st_mtime)
+            ctime = float(stat.st_ctime)
+            rel = to_relative(root, full_path)
+            meta = {"type": "file", "size": size, "mtime": mtime,
+                    "ctime": ctime, "sha256": "", "hash_kind": ""}
+
+            # 三个时间戳 + 大小都没变 → 内容必然没变，直接复用旧哈希
+            old = previous_entries.get(rel)
+            if (isinstance(old, dict) and old.get("type") == "file"
+                    and old.get("size") == size
+                    and abs(safe_float(old.get("mtime", -1)) - mtime) < 1e-6
+                    and abs(safe_float(old.get("ctime", -1)) - ctime) < 1e-6):
+                meta["sha256"] = old.get("sha256", "")
+                meta["hash_kind"] = _hash_kind(old)
+            else:
+                pending.append((rel, full_path, size))
+
+            entries[rel] = meta
+            stat_count += 1
+            if progress and stat_count % 200 == 0:
+                progress(stat_count)
+
+    # 只有"新增或发生变化"的文件才需要读内容；并行化降低大量小文件的等待时间
+    if pending:
+        def work(item):
+            rel, path, size = item
+            digest, kind = compute_file_hash(path, size)
+            return rel, digest, kind
+
+        with ThreadPoolExecutor(max_workers=HASH_WORKERS) as pool:
+            futures = [pool.submit(work, item) for item in pending]
+            for idx, future in enumerate(as_completed(futures), 1):
+                if is_cancelled and is_cancelled():
+                    for f in futures:
+                        f.cancel()
+                    raise ScanCancelled()
+                rel, digest, kind = future.result()
+                entries[rel]["sha256"] = digest
+                entries[rel]["hash_kind"] = kind
+                if progress and idx % 100 == 0:
+                    progress(stat_count + idx)
+    if progress:
+        progress(stat_count + len(pending))
     return entries, problems
 
 
@@ -350,7 +454,9 @@ def diff_snapshots(history: dict, current: dict) -> dict:
             continue  # 目录没有「内容」概念
         cur_hash = cur.get("sha256") or ""
         old_hash = old.get("sha256") or ""
-        if cur_hash and old_hash:
+        # 只有「同类哈希」才能直接比：老快照是全文哈希，新快照对超大文件
+        # 改为采样哈希，两者不可比，此时回退到大小 + 修改时间。
+        if cur_hash and old_hash and _hash_kind(cur) == _hash_kind(old):
             changed = cur_hash != old_hash
         else:
             # 旧版快照 / 超大文件无哈希时回退到大小+修改时间
@@ -384,7 +490,7 @@ def diff_snapshots(history: dict, current: dict) -> dict:
         """判断配对成功的这一对文件，内容是否也发生了变化。"""
         old_hash = old.get("sha256") or ""
         new_hash = new.get("sha256") or ""
-        if old_hash and new_hash:
+        if old_hash and new_hash and _hash_kind(old) == _hash_kind(new):
             return old_hash != new_hash
         return (safe_int(old.get("size")) != safe_int(new.get("size"))
                 or abs(safe_float(old.get("mtime"))
@@ -461,17 +567,18 @@ def diff_snapshots(history: dict, current: dict) -> dict:
             continue
         digest = meta.get("sha256") or ""
         if digest and safe_int(meta.get("size"), 0) > 0:
-            hash_removed[digest].append(rel)
+            # 哈希类型也要一致：全文摘要与采样摘要不可直接比较
+            hash_removed[(_hash_kind(meta), digest)].append(rel)
     for rel, meta in added_files.items():
         if rel in matched_added:
             continue
         digest = meta.get("sha256") or ""
         if digest and safe_int(meta.get("size"), 0) > 0:
-            hash_added[digest].append(rel)
+            hash_added[(_hash_kind(meta), digest)].append(rel)
 
-    for digest in sorted(set(hash_removed) & set(hash_added)):
-        olds = sorted(hash_removed[digest])
-        news = sorted(hash_added[digest])
+    for key in sorted(set(hash_removed) & set(hash_added)):
+        olds = sorted(hash_removed[key])
+        news = sorted(hash_added[key])
 
         # 4a. 优先配同名文件：跨盘移动通常保留文件名
         for old_rel in olds:
@@ -668,16 +775,34 @@ class ScanWorker(QThread):
     # payload: {"entries": {...}, "problems": [...]}；error: 错误信息或 None
     # entries 同时包含文件与目录（含空目录），由条目的 "type" 字段区分
     scan_done = pyqtSignal(object, object)
+    scan_progress = pyqtSignal(int)     # 已处理文件数
+    scan_cancelled = pyqtSignal()       # 用户主动取消
 
-    def __init__(self, root: str, parent=None):
+    def __init__(self, root: str, previous_entries: dict | None = None, parent=None):
         super().__init__(parent)
         self.root = root
+        self.previous_entries = previous_entries or {}
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """请求中止扫描；scan_folder 会在下一个检查点退出。"""
+        self._cancelled = True
 
     def run(self) -> None:
         # 线程内抛出的异常无法跨线程传递，必须在这里捕获后通过信号返回
         try:
-            entries, problems = scan_folder(self.root)
+            entries, problems = scan_folder(
+                self.root,
+                previous_entries=self.previous_entries,
+                progress=lambda count: self.scan_progress.emit(count),
+                is_cancelled=lambda: self._cancelled,
+            )
+            if self._cancelled:
+                self.scan_cancelled.emit()
+                return
             self.scan_done.emit({"entries": entries, "problems": problems}, None)
+        except ScanCancelled:
+            self.scan_cancelled.emit()
         except Exception as exc:
             self.scan_done.emit(None, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
 
@@ -724,17 +849,23 @@ class ResultTextEdit(QPlainTextEdit):
         rects: dict[int, QRect] = {}
         if not self.jump_lines:
             return rects
-        doc = self.document()
-        for line_no in self.jump_lines:
-            block = doc.findBlockByNumber(line_no)
-            if not block.isValid():
-                continue
-            # blockBoundingGeometry 已返回视口坐标，自动含滚动偏移，无需再减 contentOffset
+        # 只遍历"当前可见"的文本块。旧实现遍历全部跳转行，且每次
+        # findBlockByNumber 都是 O(n)，几万行结果时每次重绘/鼠标移动
+        # 都会变成平方级开销，界面看起来就是卡死。
+        viewport = self.viewport()
+        bottom = viewport.height()
+        x = viewport.width() - self.BTN_W - 10
+        block = self.firstVisibleBlock()
+        while block.isValid():
             geo = self.blockBoundingGeometry(block)
-            y = int(geo.y() + (geo.height() - self.BTN_H) / 2)
-            # 所有按钮统一右对齐成一列，整齐落在结果区最后端
-            x = self.viewport().width() - self.BTN_W - 10
-            rects[line_no] = QRect(x, y, self.BTN_W, self.BTN_H)
+            if geo.y() > bottom:
+                break
+            line_no = block.blockNumber()
+            if line_no in self.jump_lines and geo.bottom() >= 0:
+                y = int(geo.y() + (geo.height() - self.BTN_H) / 2)
+                # 所有按钮统一右对齐成一列，整齐落在结果区最后端
+                rects[line_no] = QRect(x, y, self.BTN_W, self.BTN_H)
+            block = block.next()
         return rects
 
     def paintEvent(self, event) -> None:
@@ -1058,7 +1189,7 @@ class FolderDiffApp(QWidget):
 
     # -------------------------------------------------- 界面搭建 ----------
     def init_ui(self) -> None:
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME}  v{VERSION}")
         self.setObjectName("mainWindow")
         self.setMinimumSize(960, 660)
         self.setAcceptDrops(True)  # 关键：允许把文件夹拖进窗口
@@ -1089,6 +1220,11 @@ class FolderDiffApp(QWidget):
         title_col.addWidget(title)
         title_col.addWidget(subtitle)
         hl.addLayout(title_col)
+        # 版本号直接显示在窗口标题和顶部品牌条，分享 exe 时一眼可辨
+        version_tag = QLabel(f"v{VERSION}")
+        version_tag.setObjectName("versionTag")
+        version_tag.setToolTip(f"当前版本：v{VERSION}")
+        hl.addWidget(version_tag)
         hl.addStretch(1)
         tip = QLabel("把文件夹拖进窗口即可开始")
         tip.setObjectName("headerTip")
@@ -1135,6 +1271,12 @@ class FolderDiffApp(QWidget):
         self.btn_compare.clicked.connect(self.compare)
         button_row.addWidget(self.btn_scan)
         button_row.addWidget(self.btn_compare)
+        self.btn_cancel = QPushButton("■  取消扫描")
+        self.btn_cancel.setObjectName("danger")
+        self.btn_cancel.setToolTip("中止正在进行的扫描（已完成的扫描不会丢失）")
+        self.btn_cancel.clicked.connect(self.cancel_scan)
+        self.btn_cancel.setVisible(False)
+        button_row.addWidget(self.btn_cancel)
         button_row.addStretch(1)
         self.btn_copy = QPushButton("复制全部结果")
         self.btn_copy.clicked.connect(self.copy_result)
@@ -1213,6 +1355,11 @@ class FolderDiffApp(QWidget):
             }
             QLabel#title { color:white; font-size:17px; font-weight:600; }
             QLabel#subtitle { color:#c9dcf2; font-size:11px; }
+            QLabel#versionTag {
+                color:#e8f2ff; font-size:11px; font-weight:600;
+                background:#285f99; border:1px solid #4a90d9;
+                border-radius:10px; padding:2px 9px;
+            }
             QLabel#headerTip {
                 color:#dbe9f8; font-size:11px; background:#1e4b7d;
                 border-radius:12px; padding:4px 12px;
@@ -1300,23 +1447,39 @@ class FolderDiffApp(QWidget):
         full.select(QTextCursor.Document)
         full.setCharFormat(black_fmt)
 
+        def consecutive_ranges(lines):
+            """把行号压成连续区间，避免上万条结果创建上万个 QTextCursor。"""
+            ordered = sorted(set(lines))
+            if not ordered:
+                return []
+            ranges = []
+            start = prev = ordered[0]
+            for line_no in ordered[1:]:
+                if line_no == prev + 1:
+                    prev = line_no
+                else:
+                    ranges.append((start, prev))
+                    start = prev = line_no
+            ranges.append((start, prev))
+            return ranges
+
         for color, line_nos in ((QColor("#277a3b"), green_lines),
                                 (QColor("#c53030"), red_lines),
                                 (QColor("#b7791f"), amber_lines),
                                 (QColor("#2b6cb0"), blue_lines)):
             fmt = QTextCharFormat()
             fmt.setForeground(color)
-            for line_no in line_nos:
-                block = doc.findBlockByNumber(line_no)
-                if not block.isValid():
+            for first_no, last_no in consecutive_ranges(line_nos):
+                first = doc.findBlockByNumber(first_no)
+                last = doc.findBlockByNumber(last_no)
+                if not first.isValid() or not last.isValid():
                     continue
                 cursor = QTextCursor(doc)
-                # 只选中行内的可见字符，不含结尾换行符——
+                # 只选中到最后一行的可见字符，不含结尾换行符——
                 # 否则换行符会继承颜色，导致紧邻的说明/提示行串色。
-                start = block.position()
-                end = start + max(block.length() - 1, 0)
-                cursor.setPosition(start)
-                cursor.setPosition(end, QTextCursor.KeepAnchor)
+                cursor.setPosition(first.position())
+                cursor.setPosition(last.position() + max(last.length() - 1, 0),
+                                   QTextCursor.KeepAnchor)
                 cursor.setCharFormat(fmt)
 
     def open_and_select_folder(self, line_text: str) -> None:
@@ -1339,14 +1502,15 @@ class FolderDiffApp(QWidget):
             self.set_status(f"定位失败：{exc}")
 
     def set_busy(self, busy: bool) -> None:
-        """扫描期间禁用所有按钮并显示等待光标。"""
+        """扫描期间禁用其他按钮，只留下「取消扫描」可用。"""
         for button in (self.btn_choose, self.btn_scan, self.btn_compare,
                        self.btn_copy, self.btn_clear, self.btn_delete_history):
             button.setEnabled(not busy)
+        self.btn_cancel.setVisible(busy)
+        self.btn_cancel.setEnabled(busy)
+        # 扫描在后台线程跑，主界面保持响应，不再强制显示全局等待光标
         if busy:
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-        else:
-            QApplication.restoreOverrideCursor()
+            self.btn_cancel.setFocus()
 
     def check_folder(self) -> bool:
         """执行操作前校验目标文件夹是否仍然有效。"""
@@ -1422,14 +1586,43 @@ class FolderDiffApp(QWidget):
         self.start_scan()
 
     def start_scan(self) -> None:
-        """启动后台扫描线程。"""
+        """启动后台扫描线程，并把上次快照传进去以复用哈希。"""
         if not self.check_folder():
             return
         self.set_busy(True)
-        self.set_result(f"正在扫描：{self.folder}\n文件较多时可能需要几秒，请稍候……")
-        self.worker = ScanWorker(self.folder, self)
+        self.set_result(f"正在扫描：{self.folder}\n大文件夹首次扫描可能需要一会儿，之后再次扫描会快很多……")
+        # 读取上次快照：未变化的文件直接复用哈希，不再逐文件读取内容
+        previous: dict = {}
+        try:
+            database, _warning = load_database(data_file_path())
+            old = database["folders"].get(folder_key(self.folder))
+            if isinstance(old, dict) and isinstance(old.get("files"), dict):
+                previous = old["files"]
+        except Exception:
+            previous = {}
+        self.worker = ScanWorker(self.folder, previous, self)
         self.worker.scan_done.connect(self.on_scan_done)
+        self.worker.scan_progress.connect(self.on_scan_progress)
+        self.worker.scan_cancelled.connect(self.on_scan_cancelled)
         self.worker.start()
+
+    def on_scan_progress(self, count: int) -> None:
+        """后台扫描进度提示（只更新状态栏，不重建结果文本）。"""
+        self.set_status(f"正在扫描：已处理 {count} 个文件…")
+
+    def cancel_scan(self) -> None:
+        """用户点「取消扫描」：通知后台线程在下一个检查点退出。"""
+        worker = getattr(self, "worker", None)
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            self.set_status("正在取消扫描…")
+            self.btn_cancel.setEnabled(False)
+
+    def on_scan_cancelled(self) -> None:
+        """扫描被取消：恢复界面，保留上一次的对比结果。"""
+        self.set_busy(False)
+        self.set_status("已取消扫描")
+        self.set_result("扫描已取消，未修改历史记录。可重新点击【扫描并记录】或【对比差异】。")
 
     def on_scan_done(self, payload, error) -> None:
         """扫描完成回调（运行在主线程，可安全操作界面）。"""
@@ -1773,6 +1966,7 @@ class FolderDiffApp(QWidget):
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(VERSION)
     app.setOrganizationName(APP_NAME)
     window = FolderDiffApp()
     window.show()
