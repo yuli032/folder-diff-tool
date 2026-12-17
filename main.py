@@ -32,9 +32,11 @@
 
     8. 顶端栏「管理历史记录」：表格展示已记录条目，支持过滤、按条删除，
        删除只影响选中条目，不波及其他记录与其他文件夹。
-    9. 大文件夹性能（v1.6）：未变化文件复用上次哈希（不打开文件），
-       需重算的文件并行读取，超大文件用头尾采样哈希；扫描线程可取消，
-       状态栏显示进度；结果区只绘制可见按钮、合并连续着色行。
+    9. 大文件夹性能与可靠性：未变化文件复用上次哈希，超大文件多点采样；
+       采样文件同时检查 mtime，避免窗口外修改漏报；哈希前后二次 stat，
+       持续写入的文件不进入基线；扫描与变更包复制均在后台线程执行。
+   10. 变更交付（v1.8）：新增/修改/移动后的文件可保留目录结构复制到
+       目标位置（不删除源文件），对比结果可导出 CSV、JSON、rclone 清单。
 
 运行方式：
     源码运行：  python main.py
@@ -44,6 +46,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -81,7 +84,7 @@ from PyQt5.QtWidgets import (
 # 全局常量
 # ---------------------------------------------------------------------------
 APP_NAME = "文件夹变化对比器"
-VERSION = "1.7.0"                            # 程序版本：窗口标题与顶部品牌条同步显示
+VERSION = "1.8.0"                            # 程序版本：窗口标题与顶部品牌条同步显示
 DATA_FILENAME = "folder_diff_records.json"   # 历史快照数据文件
 SCHEMA_VERSION = 1                           # 数据结构版本，便于以后升级兼容
 
@@ -303,11 +306,12 @@ def scan_folder(root: str, previous_entries: dict | None = None,
                 progress=None, is_cancelled=None) -> tuple[dict, list[str]]:
     """递归扫描文件夹。
 
-    性能优化（v1.6）：
-      1. 只做一次 stat；文件的 (size, mtime, ctime) 与上次快照完全一致时，
-         直接复用上次的哈希，完全不打开文件——重复扫描同一大文件夹几乎是瞬时的；
+    性能与可靠性（v1.8）：
+      1. 文件的 (size, mtime, ctime) 与上次快照完全一致时，直接复用哈希；
       2. 需要哈希的文件用线程池并行读取，重叠磁盘 I/O 等待；
-      3. 超大文件 / 视频改用固定 5 点采样哈希，不再整文件读取。
+      3. 超大文件 / 视频改用固定 5 点采样哈希，不再整文件读取；
+      4. 哈希前后二次 stat：发现文件在读取期间变化时自动重试一次；
+         两次仍不稳定则标为 unstable、清空哈希，记录快照时不会纳入基线。
 
     previous_entries: 上一次快照的 {相对路径: 元信息}，用于复用哈希。
     progress:         可选回调 progress(已处理文件数)，用于界面进度提示。
@@ -323,7 +327,8 @@ def scan_folder(root: str, previous_entries: dict | None = None,
     entries: dict[str, dict] = {}
     problems: list[str] = []
     previous_entries = previous_entries or {}
-    pending: list[tuple[str, str, int]] = []   # 需要重新算哈希的文件
+    # 待哈希项同时携带第一次 stat 的三项元数据，供读取后的稳定性复核
+    pending: list[tuple[str, str, int, float, float]] = []
     stat_count = 0
 
     def on_walk_error(err: OSError) -> None:
@@ -361,7 +366,7 @@ def scan_folder(root: str, previous_entries: dict | None = None,
                 meta["sha256"] = old.get("sha256", "")
                 meta["hash_kind"] = _hash_kind(old)
             else:
-                pending.append((rel, full_path, size))
+                pending.append((rel, full_path, size, mtime, ctime))
 
             entries[rel] = meta
             stat_count += 1
@@ -371,9 +376,26 @@ def scan_folder(root: str, previous_entries: dict | None = None,
     # 只有"新增或发生变化"的文件才需要读内容；并行化降低大量小文件的等待时间
     if pending:
         def work(item):
-            rel, path, size = item
-            digest, kind = compute_file_hash(path, size)
-            return rel, digest, kind
+            rel, path, size, mtime, ctime = item
+            # 文件可能在扫描期间被编辑器、下载器或录制软件持续写入。
+            # 读取后再次 stat；不一致就用最新元数据重试一次，最多两次。
+            for _attempt in range(2):
+                digest, kind = compute_file_hash(path, size)
+                try:
+                    after = os.stat(path)
+                except OSError:
+                    return rel, "", "", True, size, mtime, ctime
+                new_size = int(after.st_size)
+                new_mtime = float(after.st_mtime)
+                new_ctime = float(after.st_ctime)
+                stable = (new_size == size
+                          and abs(new_mtime - mtime) < 1e-6
+                          and abs(new_ctime - ctime) < 1e-6)
+                if stable:
+                    return rel, digest, kind, False, size, mtime, ctime
+                size, mtime, ctime = new_size, new_mtime, new_ctime
+            # 连续两次都在变化：保留最新元数据用于提示，但哈希不可信
+            return rel, "", "", True, size, mtime, ctime
 
         with ThreadPoolExecutor(max_workers=HASH_WORKERS) as pool:
             futures = [pool.submit(work, item) for item in pending]
@@ -382,9 +404,17 @@ def scan_folder(root: str, previous_entries: dict | None = None,
                     for f in futures:
                         f.cancel()
                     raise ScanCancelled()
-                rel, digest, kind = future.result()
-                entries[rel]["sha256"] = digest
-                entries[rel]["hash_kind"] = kind
+                rel, digest, kind, unstable, size, mtime, ctime = future.result()
+                meta = entries[rel]
+                meta.update({"size": size, "mtime": mtime, "ctime": ctime,
+                             "sha256": digest, "hash_kind": kind})
+                if unstable:
+                    meta["unstable"] = True
+                    problems.append(
+                        f"文件在扫描期间持续变化：{to_absolute(root, rel)}"
+                        "（本次未建立可靠内容基线）")
+                elif not digest:
+                    problems.append(f"无法读取文件内容：{to_absolute(root, rel)}")
                 if progress and idx % 100 == 0:
                     progress(stat_count + idx)
     if progress:
@@ -410,6 +440,33 @@ def safe_float(value, default: float = 0.0) -> float:
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def _size_or_mtime_changed(old: dict, new: dict) -> bool:
+    """大小或修改时间是否变化；供旧快照和采样哈希回退判定使用。"""
+    return (safe_int(old.get("size")) != safe_int(new.get("size"))
+            or abs(safe_float(old.get("mtime"))
+                   - safe_float(new.get("mtime"))) > 1e-6)
+
+
+def _file_content_changed(old: dict, new: dict) -> bool:
+    """统一的文件内容修改判定。
+
+    - full：全文哈希可信，仅时间戳变化不会误报；
+    - sample/sample5：采样窗口之外也可能被编辑，因此除了哈希，还必须
+      把大小与 mtime 纳入判定，避免“窗口外修改且大小不变”被漏报；
+    - 扫描期间持续变化的文件：保守地标为修改，提示用户稳定后复核。
+    """
+    if new.get("unstable"):
+        return True
+    old_hash = old.get("sha256") or ""
+    new_hash = new.get("sha256") or ""
+    if old_hash and new_hash and _hash_kind(old) == _hash_kind(new):
+        kind = _hash_kind(new)
+        if kind.startswith("sample"):
+            return old_hash != new_hash or _size_or_mtime_changed(old, new)
+        return old_hash != new_hash
+    return _size_or_mtime_changed(old, new)
 
 
 def diff_snapshots(history: dict, current: dict) -> dict:
@@ -452,21 +509,9 @@ def diff_snapshots(history: dict, current: dict) -> dict:
         old = history[rel]
         if cur.get("type") != "file" or old.get("type", "file") != "file":
             continue  # 目录没有「内容」概念
-        cur_hash = cur.get("sha256") or ""
-        old_hash = old.get("sha256") or ""
-        # 只有「同类哈希」才能直接比：老快照是全文哈希，新快照对超大文件
-        # 改为采样哈希，两者不可比，此时回退到大小 + 修改时间。
-        if cur_hash and old_hash and _hash_kind(cur) == _hash_kind(old):
-            changed = cur_hash != old_hash
-        else:
-            # 旧版快照 / 超大文件无哈希时回退到大小+修改时间
-            try:
-                changed = (cur.get("size") != old.get("size")
-                           or abs(float(cur.get("mtime", 0))
-                                  - float(old.get("mtime", 0))) > 1e-6)
-            except (TypeError, ValueError):
-                changed = cur.get("size") != old.get("size")
-        if changed:
+        # 全文哈希与采样哈希采用不同精度；采样结果必须同时检查 mtime，
+        # 防止固定窗口之外的修改被漏掉。具体规则集中在 _file_content_changed。
+        if _file_content_changed(old, cur):
             modified.append(rel)
 
     # ---- 2. 文件移动 / 重命名：多轮一对一配对 ----
@@ -488,13 +533,7 @@ def diff_snapshots(history: dict, current: dict) -> dict:
 
     def content_changed_between(old: dict, new: dict) -> bool:
         """判断配对成功的这一对文件，内容是否也发生了变化。"""
-        old_hash = old.get("sha256") or ""
-        new_hash = new.get("sha256") or ""
-        if old_hash and new_hash and _hash_kind(old) == _hash_kind(new):
-            return old_hash != new_hash
-        return (safe_int(old.get("size")) != safe_int(new.get("size"))
-                or abs(safe_float(old.get("mtime"))
-                       - safe_float(new.get("mtime"))) > 1e-6)
+        return _file_content_changed(old, new)
 
     def take(old_rel: str, new_rel: str, changed: bool) -> None:
         """登记一对配对结果（旧路径 -> 新路径）。"""
@@ -638,7 +677,7 @@ def diff_snapshots(history: dict, current: dict) -> dict:
     new_dirs = {r for r in added_rel if current[r].get("type") == "dir"}
     dir_votes: dict[tuple[str, str], int] = defaultdict(int)
 
-    for old_rel, new_rel, _content_changed in renamed_files:
+    for old_rel, new_rel, _changed_flag in renamed_files:
         old_parent = posixpath.dirname(old_rel)
         new_parent = posixpath.dirname(new_rel)
         # 逐级向上投票：A/sub/f.txt -> B/sub/f.txt 会同时投给
@@ -698,6 +737,203 @@ def diff_snapshots(history: dict, current: dict) -> dict:
         "modified": modified,
         "renamed": renamed,
     }
+
+
+# ---------------------------------------------------------------------------
+# 变更交付与导出：全部复用 diff_snapshots 的结构化结果
+# ---------------------------------------------------------------------------
+
+def stable_snapshot_entries(entries: dict) -> dict:
+    """过滤扫描期间持续变化的文件，避免把不可靠哈希写成下次基线。"""
+    return {rel: meta for rel, meta in entries.items()
+            if not (isinstance(meta, dict) and meta.get("unstable"))}
+
+
+def human_size(size: int) -> str:
+    """把字节数格式化为便于预检阅读的文本。"""
+    value = float(max(0, size))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.2f} {unit}"
+        value /= 1024
+    return f"{value:.2f} PB"
+
+
+def build_delivery_plan(root: str, diff: dict, current: dict) -> list[dict]:
+    """生成变更包计划：新增、修改、移动后的新路径；不包含任何删除动作。
+
+    新增/移动的空目录也会保留。又改又移只保留一个目标路径，并把原因合并，
+    避免同一文件被复制两次。
+    """
+    plan: dict[str, dict] = {}
+
+    def add(rel: str, kind: str, reason: str) -> None:
+        meta = current.get(rel)
+        if kind not in ("file", "dir") or not isinstance(meta, dict):
+            return
+        item = plan.setdefault(rel, {
+            "relative_path": rel,
+            "source_path": to_absolute(root, rel),
+            "type": kind,
+            "size": safe_int(meta.get("size"), 0) if kind == "file" else 0,
+            "reasons": [],
+        })
+        if reason not in item["reasons"]:
+            item["reasons"].append(reason)
+
+    for rel, meta in diff.get("added", []):
+        add(rel, meta.get("type", "file"), "added")
+    for rel in diff.get("modified", []):
+        add(rel, "file", "modified")
+    for _old, new, kind, changed in diff.get("renamed", []):
+        add(new, kind, "renamed_modified" if kind == "file" and changed else "renamed")
+    return sorted(plan.values(), key=lambda item: item["relative_path"].lower())
+
+
+def safe_destination_path(root: str, relative_path: str) -> str:
+    """把相对路径安全地拼到目标根目录，拒绝绝对路径与 .. 越界。"""
+    rel = str(relative_path).replace("\\", "/")
+    parts = rel.split("/")
+    if (not rel or rel.startswith("/") or os.path.isabs(rel)
+            or os.path.splitdrive(rel)[0]
+            or any(part in ("", ".", "..") for part in parts)):
+        raise ValueError(f"非法相对路径：{relative_path}")
+    root_abs = os.path.abspath(root)
+    target = os.path.abspath(os.path.join(root_abs, *parts))
+    if os.path.normcase(os.path.commonpath([root_abs, target])) != os.path.normcase(root_abs):
+        raise ValueError(f"目标路径越界：{relative_path}")
+    return target
+
+
+def copy_change_package(plan: list[dict], destination: str,
+                        progress=None, is_cancelled=None) -> dict:
+    """按计划复制变更文件，保留相对路径；覆盖目标同名文件，不碰源文件。
+
+    返回统计与逐项错误；调用方可随时通过 is_cancelled 请求停止。
+    """
+    files = [item for item in plan if item.get("type") == "file"]
+    result = {
+        "destination": os.path.abspath(destination),
+        "total_files": len(files),
+        "total_dirs": len(plan) - len(files),
+        "total_bytes": sum(safe_int(item.get("size"), 0) for item in files),
+        "copied_files": 0,
+        "created_dirs": 0,
+        "copied_bytes": 0,
+        "cancelled": False,
+        "errors": [],
+    }
+    os.makedirs(destination, exist_ok=True)
+    total = len(plan)
+    for index, item in enumerate(plan, 1):
+        if is_cancelled and is_cancelled():
+            result["cancelled"] = True
+            break
+        rel = item["relative_path"]
+        try:
+            target = safe_destination_path(destination, rel)
+            source = item["source_path"]
+            if os.path.normcase(os.path.abspath(source)) == os.path.normcase(target):
+                raise ValueError("源路径与目标路径相同")
+            if item.get("type") == "dir":
+                existed = os.path.isdir(target)
+                os.makedirs(target, exist_ok=True)
+                if not existed:
+                    result["created_dirs"] += 1
+            else:
+                if not os.path.isfile(source):
+                    raise FileNotFoundError("源文件不存在或不是普通文件")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                actual_size = os.path.getsize(source)
+                shutil.copy2(source, target)
+                result["copied_files"] += 1
+                result["copied_bytes"] += actual_size
+        except Exception as exc:
+            result["errors"].append(f"{rel}：{type(exc).__name__}: {exc}")
+        if progress:
+            progress(index, total)
+    return result
+
+
+def _json_entry(rel: str, meta: dict) -> dict:
+    """导出快照条目的公共字段，不把内部临时状态写进报告。"""
+    return {
+        "path": rel,
+        "type": meta.get("type", "file"),
+        "size": safe_int(meta.get("size"), 0),
+        "mtime": safe_float(meta.get("mtime")),
+        "ctime": safe_float(meta.get("ctime")),
+        "sha256": meta.get("sha256") or "",
+        "hash_kind": _hash_kind(meta),
+    }
+
+
+def export_diff_json(path: str, root: str, diff: dict, current: dict,
+                     generated_at: str) -> dict:
+    """导出完整结构化 JSON（UTF-8），同时附带变更包计划。"""
+    plan = build_delivery_plan(root, diff, current)
+    data = {
+        "application": APP_NAME,
+        "version": VERSION,
+        "root": root,
+        "generated_at": generated_at,
+        "summary": {key: len(diff.get(key, []))
+                    for key in ("added", "removed", "modified", "renamed")},
+        "changes": {
+            "added": [_json_entry(rel, meta) for rel, meta in diff.get("added", [])],
+            "removed": [_json_entry(rel, meta) for rel, meta in diff.get("removed", [])],
+            "modified": [_json_entry(rel, current[rel]) for rel in diff.get("modified", [])
+                         if rel in current],
+            "renamed": [{"old_path": old, "new_path": new, "type": kind,
+                         "content_changed": changed}
+                        for old, new, kind, changed in diff.get("renamed", [])],
+        },
+        "delivery_plan": plan,
+        "note": "delivery_plan 只含新增、修改与移动后的新路径，不包含删除操作。",
+    }
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    return data
+
+
+def export_diff_csv(path: str, root: str, diff: dict, current: dict) -> int:
+    """导出 Excel 友好的 UTF-8 BOM CSV，返回数据行数。"""
+    rows: list[list] = []
+
+    def add(category, rel, meta, old_rel="", changed=""):
+        kind = meta.get("type", "file")
+        rows.append([category, rel, old_rel, kind,
+                     safe_int(meta.get("size"), 0) if kind == "file" else "",
+                     changed, to_absolute(root, rel)])
+
+    for rel, meta in diff.get("added", []):
+        add("added", rel, meta)
+    for rel, meta in diff.get("removed", []):
+        add("removed", rel, meta)
+    for rel in diff.get("modified", []):
+        if rel in current:
+            add("modified", rel, current[rel])
+    for old, new, kind, changed in diff.get("renamed", []):
+        meta = current.get(new, {"type": kind})
+        add("renamed_modified" if kind == "file" and changed else "renamed",
+            new, meta, old, str(bool(changed)).lower())
+
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["category", "relative_path", "old_relative_path",
+                         "type", "size_bytes", "content_changed", "absolute_path"])
+        writer.writerows(rows)
+    return len(rows)
+
+
+def export_rclone_manifest(path: str, plan: list[dict]) -> int:
+    """导出 rclone --files-from 清单：仅文件、相对路径、UTF-8 无 BOM。"""
+    rels = [item["relative_path"].replace("\\", "/") for item in plan
+            if item.get("type") == "file"]
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(rels) + ("\n" if rels else ""))
+    return len(rels)
 
 
 def load_database(path: str) -> tuple[dict, str | None]:
@@ -805,6 +1041,34 @@ class ScanWorker(QThread):
             self.scan_cancelled.emit()
         except Exception as exc:
             self.scan_done.emit(None, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
+
+
+class DeliveryWorker(QThread):
+    """后台复制变更包，避免大文件 / 视频复制时卡住界面。"""
+
+    delivery_done = pyqtSignal(object, object)
+    delivery_progress = pyqtSignal(int, int)
+
+    def __init__(self, plan: list[dict], destination: str, parent=None):
+        super().__init__(parent)
+        self.plan = plan
+        self.destination = destination
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def run(self) -> None:
+        try:
+            result = copy_change_package(
+                self.plan, self.destination,
+                progress=lambda done, total: self.delivery_progress.emit(done, total),
+                is_cancelled=lambda: self._cancelled,
+            )
+            self.delivery_done.emit(result, None)
+        except Exception as exc:
+            self.delivery_done.emit(
+                None, f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}")
 
 
 # ===========================================================================
@@ -1184,7 +1448,10 @@ class FolderDiffApp(QWidget):
         super().__init__()
         self.folder: str = ""          # 当前目标文件夹（绝对路径）
         self.worker: ScanWorker | None = None
+        self.delivery_worker: DeliveryWorker | None = None
         self.pending_action: str = ""  # "record" 或 "compare"，用于回调分发
+        self.last_diff: dict | None = None  # 最近一次有效对比（供复制与导出）
+        self._busy = False
         self.init_ui()
 
     # -------------------------------------------------- 界面搭建 ----------
@@ -1291,6 +1558,30 @@ class FolderDiffApp(QWidget):
         button_row.addWidget(self.btn_clear)
         button_row.addWidget(self.btn_delete_history)
         root.addLayout(button_row)
+
+        # ---- 变更交付 / 导出行（只使用最近一次有效对比结果） ----
+        delivery_row = QHBoxLayout()
+        delivery_row.setSpacing(8)
+        delivery_label = QLabel("变更交付")
+        delivery_label.setObjectName("section")
+        delivery_row.addWidget(delivery_label)
+        self.btn_package = QPushButton("📦 复制变化文件到…")
+        self.btn_package.setToolTip(
+            "保留相对目录，复制新增、修改和移动后的文件；不删除任何源文件")
+        self.btn_package.clicked.connect(self.copy_changes)
+        self.btn_export_csv = QPushButton("导出 CSV")
+        self.btn_export_csv.clicked.connect(lambda: self.export_result("csv"))
+        self.btn_export_json = QPushButton("导出 JSON")
+        self.btn_export_json.clicked.connect(lambda: self.export_result("json"))
+        self.btn_export_rclone = QPushButton("导出 rclone 清单")
+        self.btn_export_rclone.setToolTip("生成可用于 rclone --files-from 的相对路径清单")
+        self.btn_export_rclone.clicked.connect(lambda: self.export_result("rclone"))
+        for button in (self.btn_package, self.btn_export_csv,
+                       self.btn_export_json, self.btn_export_rclone):
+            button.setEnabled(False)
+            delivery_row.addWidget(button)
+        delivery_row.addStretch(1)
+        root.addLayout(delivery_row)
 
         # ---- 结果区卡片 ----
         result_card = QFrame()
@@ -1502,15 +1793,25 @@ class FolderDiffApp(QWidget):
             self.set_status(f"定位失败：{exc}")
 
     def set_busy(self, busy: bool) -> None:
-        """扫描期间禁用其他按钮，只留下「取消扫描」可用。"""
+        """扫描/复制期间禁用其他按钮，只留下「取消」可用。"""
+        self._busy = busy
         for button in (self.btn_choose, self.btn_scan, self.btn_compare,
-                       self.btn_copy, self.btn_clear, self.btn_delete_history):
+                       self.btn_copy, self.btn_clear, self.btn_delete_history,
+                       self.btn_manage_history):
             button.setEnabled(not busy)
+        self.update_delivery_buttons()
         self.btn_cancel.setVisible(busy)
         self.btn_cancel.setEnabled(busy)
-        # 扫描在后台线程跑，主界面保持响应，不再强制显示全局等待光标
+        # 耗时操作在后台线程跑，主界面保持响应，不强制全局等待光标
         if busy:
             self.btn_cancel.setFocus()
+
+    def update_delivery_buttons(self) -> None:
+        """只有存在最近一次有效对比、且当前空闲时才允许复制/导出。"""
+        enabled = bool(self.last_diff) and not self._busy
+        for button in (self.btn_package, self.btn_export_csv,
+                       self.btn_export_json, self.btn_export_rclone):
+            button.setEnabled(enabled)
 
     def check_folder(self) -> bool:
         """执行操作前校验目标文件夹是否仍然有效。"""
@@ -1536,6 +1837,8 @@ class FolderDiffApp(QWidget):
             self.set_result(f"错误：下面的路径不存在，或不是文件夹：\n{cleaned}")
             return
         self.folder = cleaned
+        self.last_diff = None  # 防止把上一个文件夹的结果用于复制/导出
+        self.update_delivery_buttons()
         self.path_edit.setText(cleaned)
         self.set_status(f"当前文件夹：{cleaned}")
         self.set_result(
@@ -1611,11 +1914,16 @@ class FolderDiffApp(QWidget):
         self.set_status(f"正在扫描：已处理 {count} 个文件…")
 
     def cancel_scan(self) -> None:
-        """用户点「取消扫描」：通知后台线程在下一个检查点退出。"""
+        """取消当前扫描或变更包复制；已写入的目标文件不会被反删。"""
         worker = getattr(self, "worker", None)
+        delivery = getattr(self, "delivery_worker", None)
         if worker is not None and worker.isRunning():
             worker.cancel()
             self.set_status("正在取消扫描…")
+            self.btn_cancel.setEnabled(False)
+        elif delivery is not None and delivery.isRunning():
+            delivery.cancel()
+            self.set_status("正在取消复制（已完成的文件会保留）…")
             self.btn_cancel.setEnabled(False)
 
     def on_scan_cancelled(self) -> None:
@@ -1637,6 +1945,12 @@ class FolderDiffApp(QWidget):
 
     # -------------------------------------------------- 记录快照 ---------
     def do_record(self, entries: dict, problems: list[str]) -> None:
+        # 持续变化的文件不进入基线，防止不可靠哈希影响之后的所有对比
+        unstable_count = sum(1 for v in entries.values()
+                             if isinstance(v, dict) and v.get("unstable"))
+        entries = stable_snapshot_entries(entries)
+        self.last_diff = None
+        self.update_delivery_buttons()
         # entries 同时包含文件与目录（含空目录），由 value["type"] 区分
         file_count = sum(1 for v in entries.values() if v.get("type") == "file")
         dir_count = sum(1 for v in entries.values() if v.get("type") == "dir")
@@ -1690,10 +2004,13 @@ class FolderDiffApp(QWidget):
             f"记录时间：{time_str}",
             f"数据文件：{db_path}",
         ]
+        if unstable_count:
+            lines += ["", f"⚠ {unstable_count} 个文件在扫描期间持续变化，未纳入本次基线；"
+                      "请待写入完成后重新扫描。"]
         if warning:
             lines += ["", "⚠ " + warning]
         if problems:
-            lines += ["", f"⚠ 有 {len(problems)} 项无法访问，已跳过："]
+            lines += ["", f"⚠ 有 {len(problems)} 项访问或稳定性提示："]
             lines += ["    " + item for item in problems[:20]]
             if len(problems) > 20:
                 lines.append(f"   …… 其余 {len(problems) - 20} 项已省略")
@@ -1712,6 +2029,8 @@ class FolderDiffApp(QWidget):
         每条输出均为完整绝对路径；重命名行显示「旧路径 → 新路径」，
         其【↗ 跳转】按钮定位到新路径。
         """
+        self.last_diff = None
+        self.update_delivery_buttons()
         db_path = data_file_path()
         database, warning = load_database(db_path)
         entry = database["folders"].get(folder_key(self.folder))
@@ -1728,6 +2047,14 @@ class FolderDiffApp(QWidget):
 
         history_entries: dict = entry["files"]
         diff = diff_snapshots(history_entries, current_entries)
+        generated_at = datetime.now().isoformat(timespec="seconds")
+        self.last_diff = {
+            "root": self.folder,
+            "generated_at": generated_at,
+            "diff": diff,
+            "current": current_entries,
+        }
+        self.update_delivery_buttons()
 
         # 排序便于人工核对 / 复制：保留类型以区分文件与文件夹
         def sorted_items(pairs):
@@ -1777,7 +2104,7 @@ class FolderDiffApp(QWidget):
             "文件夹变化对比结果",
             "=" * 62,
             f"文件夹：{self.folder}",
-            f"对比时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"对比时间：{generated_at.replace('T', ' ')}",
             f"历史记录时间：{last_scan}",
             f"当前记录数：{len(current_entries)}    历史记录数：{len(history_entries)}",
             "",
@@ -1858,7 +2185,8 @@ class FolderDiffApp(QWidget):
             "「又改又移」的文件会同时出现在【修改】和【移动/重命名】两个列表，"
             "便于确认哪些内容需要重新同步；"
             "点条目右侧的【↗ 跳转】按钮可在资源管理器中定位并选中（重命名行定位到新路径）；"
-            "每行均为完整绝对路径，可直接复制用于同步任务。",
+            "每行均为完整绝对路径，可直接复制用于同步任务；"
+            "也可用上方【复制变化文件到…】生成变更包，或导出 CSV / JSON / rclone 清单。",
         ]
 
         self.set_result("\n".join(lines))
@@ -1877,6 +2205,144 @@ class FolderDiffApp(QWidget):
             f"修改 {len(modified_all)}、移动/重命名 {len(renamed_items)} 项"
         )
 
+    # -------------------------------------------------- 变更包 / 导出 ---
+    def copy_changes(self) -> None:
+        """预检后后台复制最近一次对比中的变化文件，不执行删除。"""
+        payload = self.last_diff
+        if not payload:
+            self.set_status("请先完成一次有效的【对比差异】。")
+            return
+        plan = build_delivery_plan(payload["root"], payload["diff"], payload["current"])
+        files = [item for item in plan if item["type"] == "file"]
+        if not plan:
+            self.set_status("没有可复制的新增、修改或移动条目。")
+            return
+
+        destination = QFileDialog.getExistingDirectory(
+            self, "选择变更包目标目录（只会写入该目录）", os.path.expanduser("~"))
+        if not destination:
+            return
+        destination = os.path.abspath(destination)
+        source_root = os.path.abspath(payload["root"])
+        if os.path.normcase(destination) == os.path.normcase(source_root):
+            QMessageBox.warning(self, "目标目录无效", "目标目录不能与源文件夹相同。")
+            return
+
+        total_bytes = sum(item["size"] for item in files)
+        try:
+            free_bytes = shutil.disk_usage(destination).free
+        except OSError as exc:
+            QMessageBox.warning(self, "无法预检目标目录", str(exc))
+            return
+        if total_bytes > free_bytes:
+            QMessageBox.warning(
+                self, "目标空间不足",
+                f"本次约需 {human_size(total_bytes)}，目标仅剩 {human_size(free_bytes)}。\n"
+                "未复制任何文件。")
+            return
+
+        inside_source = False
+        try:
+            inside_source = os.path.normcase(os.path.commonpath(
+                [source_root, destination])) == os.path.normcase(source_root)
+        except ValueError:
+            pass
+        notice = ("\n\n注意：目标位于源文件夹内部，这些副本会出现在后续扫描中。"
+                  if inside_source else "")
+        answer = QMessageBox.question(
+            self, "确认复制变更包",
+            f"源文件夹：{source_root}\n目标目录：{destination}\n\n"
+            f"将复制 {len(files)} 个文件（{human_size(total_bytes)}），"
+            f"并保留 {len(plan) - len(files)} 个新增/移动目录。\n"
+            "目标中的同名文件会被覆盖；源文件不会修改或删除，也不执行减少列表。"
+            + notice,
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+
+        self.set_busy(True)
+        self.btn_cancel.setText("■  取消复制")
+        self.set_status(f"正在复制 {len(files)} 个变化文件…")
+        self.delivery_worker = DeliveryWorker(plan, destination, self)
+        self.delivery_worker.delivery_progress.connect(self.on_delivery_progress)
+        self.delivery_worker.delivery_done.connect(self.on_delivery_done)
+        self.delivery_worker.start()
+
+    def on_delivery_progress(self, done: int, total: int) -> None:
+        self.set_status(f"正在复制变更包：已处理 {done}/{total} 项…")
+
+    def on_delivery_done(self, result, error) -> None:
+        self.set_busy(False)
+        self.btn_cancel.setText("■  取消扫描")
+        if error:
+            self.set_status("变更包复制失败。")
+            QMessageBox.critical(self, "复制失败", error)
+            return
+        summary = (
+            f"目标目录：{result['destination']}\n"
+            f"已复制：{result['copied_files']}/{result['total_files']} 个文件，"
+            f"{human_size(result['copied_bytes'])}\n"
+            f"新建目录：{result['created_dirs']} 个\n"
+            f"失败：{len(result['errors'])} 项"
+        )
+        if result["cancelled"]:
+            summary = "复制已取消，已完成的文件保留在目标目录。\n\n" + summary
+        if result["errors"]:
+            summary += "\n\n失败明细（最多显示 10 项）：\n" + "\n".join(result["errors"][:10])
+            QMessageBox.warning(self, "变更包复制完成（有失败项）", summary)
+        else:
+            QMessageBox.information(self, "变更包复制完成", summary)
+        self.set_status(
+            f"变更包：成功 {result['copied_files']} 个，失败 {len(result['errors'])} 个"
+            + ("，已取消" if result["cancelled"] else ""))
+
+    def export_result(self, fmt: str) -> None:
+        """把最近一次有效对比导出为 CSV / JSON / rclone files-from。"""
+        payload = self.last_diff
+        if not payload:
+            self.set_status("请先完成一次有效的【对比差异】。")
+            return
+        extensions = {"csv": "csv", "json": "json", "rclone": "txt"}
+        if fmt not in extensions:
+            return
+        ext = extensions[fmt]
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        default_name = f"folder-diff-{stamp}.{ext}"
+        filters = {
+            "csv": "CSV 文件 (*.csv)",
+            "json": "JSON 文件 (*.json)",
+            "rclone": "rclone files-from 清单 (*.txt)",
+        }
+        path, _selected = QFileDialog.getSaveFileName(
+            self, "导出对比结果", os.path.join(os.path.expanduser("~"), default_name),
+            filters[fmt])
+        if not path:
+            return
+        if not path.lower().endswith("." + ext):
+            path += "." + ext
+        try:
+            if fmt == "json":
+                data = export_diff_json(path, payload["root"], payload["diff"],
+                                        payload["current"], payload["generated_at"])
+                detail = f"{sum(data['summary'].values())} 条变化"
+            elif fmt == "csv":
+                count = export_diff_csv(path, payload["root"], payload["diff"],
+                                        payload["current"])
+                detail = f"{count} 条变化"
+            else:
+                plan = build_delivery_plan(
+                    payload["root"], payload["diff"], payload["current"])
+                count = export_rclone_manifest(path, plan)
+                detail = (f"{count} 个待同步文件\n\n"
+                          f"用法：rclone copy \"{payload['root']}\" 远端:目标 "
+                          f"--files-from \"{path}\"")
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", f"{type(exc).__name__}: {exc}")
+            self.set_status("导出失败。")
+            return
+        self.set_status(f"已导出 {fmt.upper()}：{path}")
+        QMessageBox.information(self, "导出完成", f"文件：{path}\n{detail}")
+
     # -------------------------------------------------- 复制 / 清空 -----
     def copy_result(self) -> None:
         text = self.result_box.toPlainText()
@@ -1888,6 +2354,8 @@ class FolderDiffApp(QWidget):
 
     def clear_result(self) -> None:
         self.result_box.clear()
+        self.last_diff = None
+        self.update_delivery_buttons()
         self.set_status("结果已清空。")
 
     # -------------------------------------------------- 管理历史记录 -----

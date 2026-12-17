@@ -145,5 +145,73 @@ finally:
     main.MEDIA_HASH_MAX_BYTES = old_media
     main.SAMPLE_WINDOW = old_window
 
+# 8. v1.8：采样哈希不能漏掉窗口外修改；全文哈希仍不被纯时间戳变化干扰
+sample_old = {"type": "file", "size": 4096, "mtime": 100, "ctime": 1,
+              "sha256": "SAME", "hash_kind": "sample5"}
+sample_new = dict(sample_old, mtime=101)
+d = main.diff_snapshots({"big.mp4": sample_old}, {"big.mp4": sample_new})
+check("采样哈希相同但 mtime 变化仍报修改", d["modified"] == ["big.mp4"])
+full_old = dict(sample_old, hash_kind="full")
+full_new = dict(full_old, mtime=101)
+d = main.diff_snapshots({"small.txt": full_old}, {"small.txt": full_new})
+check("全文哈希相同时纯时间戳变化不误报", not d["modified"])
+d = main.diff_snapshots({"small.txt": full_old},
+                        {"small.txt": dict(full_old, unstable=True)})
+check("扫描期间不稳定的文件保守报修改", d["modified"] == ["small.txt"])
+
+# 9. v1.8：哈希前后二次 stat，持续写入的文件不进入可靠基线
+original_compute = main.compute_file_hash
+unstable_root = tempfile.mkdtemp(prefix="fd_unstable_test_")
+with open(os.path.join(unstable_root, "changing.txt"), "wb") as fh:
+    fh.write(b"A")
+
+
+def changing_hash(path, size):
+    with open(path, "ab") as fh:
+        fh.write(b"x")
+    return "UNRELIABLE", "full"
+
+
+try:
+    main.compute_file_hash = changing_hash
+    unstable_entries, unstable_problems = main.scan_folder(unstable_root)
+finally:
+    main.compute_file_hash = original_compute
+check("持续变化的文件被标记 unstable",
+      unstable_entries["changing.txt"].get("unstable") is True)
+check("持续变化的文件不保留不可靠哈希",
+      unstable_entries["changing.txt"]["sha256"] == "")
+check("不稳定文件被排除在快照基线之外",
+      main.stable_snapshot_entries(unstable_entries) == {})
+check("界面问题列表包含持续变化提示",
+      any("持续变化" in item for item in unstable_problems))
+
+# 10. v1.8：第一次读取时变化、第二次稳定，应自动恢复为可靠条目
+retry_root = tempfile.mkdtemp(prefix="fd_retry_test_")
+retry_path = os.path.join(retry_root, "retry.txt")
+with open(retry_path, "wb") as fh:
+    fh.write(b"before")
+attempts = []
+
+
+def change_once_hash(path, size):
+    if not attempts:
+        attempts.append(1)
+        with open(path, "ab") as fh:
+            fh.write(b"-changed")
+    return original_compute(path, size)
+
+
+try:
+    main.compute_file_hash = change_once_hash
+    retry_entries, _ = main.scan_folder(retry_root)
+finally:
+    main.compute_file_hash = original_compute
+check("首次不稳定后自动重试成功", not retry_entries["retry.txt"].get("unstable"))
+check("重试后保留有效全文哈希",
+      retry_entries["retry.txt"]["hash_kind"] == "full"
+      and len(retry_entries["retry.txt"]["sha256"]) == 64)
+check("重试确实只发生一次额外变化", len(attempts) == 1)
+
 print("\n结论：" + ("全部通过 ✅" if ok else "存在失败 ❌"))
 raise SystemExit(0 if ok else 1)
