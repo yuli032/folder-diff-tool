@@ -7,6 +7,13 @@
 基于 Python + PyQt5 开发，可打包为**无需额外运行环境的单文件 exe**。
 
 **当前版本：v1.8.0**（[下载最新 exe](https://github.com/yuli032/folder-diff-tool/releases/latest) · [全部版本](https://github.com/yuli032/folder-diff-tool/releases)）
+## 界面预览
+
+![FolderDiff 主界面](docs/main-window.png)
+
+![新增、减少、修改和移动/重命名结果](docs/diff-results.png)
+
+![复制变更包前的预检提示](docs/change-package.png)
 
 ## 功能特性
 
